@@ -51,7 +51,12 @@ def snapshot(path, deny, clients=HELPERS):
     return (parent.st_ino, *version(st)[1:], int(permitted))
 
 
-def header(root, icon_uid=None, sim_uid=None):
+def header(root, icon_uid=None, sim_uid=None, *, portable=False):
+    # Shipped builds must not pin inodes, timestamps or user IDs from the build host.
+    # A zero profile matches only absent control files. The plug-in declines
+    # registration if either file exists or its status cannot be determined.
+    if portable and (icon_uid is not None or sim_uid is not None):
+        raise ValueError('portable video policy cannot include per-user clients')
     lines = []
     groups = {'VIDEO': HELPERS}
     if icon_uid is not None:
@@ -67,7 +72,7 @@ def header(root, icon_uid=None, sim_uid=None):
         lines.append('#define RN_M2V_SIM_UID %d' % sim_uid)
     for kind, clients in groups.items():
         for key, deny in [('deny', True), ('on', False)]:
-            fields = snapshot(root / ('rednavi-' + key), deny, clients)
+            fields = (0,) * 6 if portable else snapshot(root / ('rednavi-' + key), deny, clients)
             lines.append('#define RN_%s_%s { %s }' %
                          (kind, key.upper(), ', '.join(str(x) + 'ULL' for x in fields)))
     return '\n'.join(lines) + '\n'
@@ -76,4 +81,8 @@ def header(root, icon_uid=None, sim_uid=None):
 if __name__ == '__main__':
     uid = os.getuid() if os.getenv('RN_M2V_USER_ICONS') == '1' else None
     sim = os.getuid() if os.getenv('RN_M2V_SIMULATOR') == '1' else None
-    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid, sim), encoding='ascii')
+    mode = os.getenv('RN_M2V_PORTABLE', '0')
+    if mode not in ('0', '1'):
+        raise ValueError('RN_M2V_PORTABLE must be 0 or 1')
+    data = header(Path('/Users/Shared'), uid, sim, portable=mode == '1')
+    Path(sys.argv[1]).write_text(data, encoding='ascii')

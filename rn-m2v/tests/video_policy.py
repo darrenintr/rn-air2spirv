@@ -8,6 +8,15 @@ snapshot = api['snapshot']
 with TemporaryDirectory() as t:
     p = Path(t)/'rednavi-deny'
     assert not snapshot(p, True)[-1]
+    absent = api['header'](Path(t))
+    assert 'RN_VIDEO_DENY' in absent and 'RN_VIDEO_ON' in absent
+    for client in ('icon_uid', 'sim_uid'):
+        try:
+            api['header'](Path(t), portable=True, **{client: 501})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('portable builds must not pin a UID')
     p.write_text('Another Application\n')
     original = snapshot(p, True)
     assert original[:2] == (p.parent.lstat().st_ino, p.lstat().st_ino)
@@ -53,6 +62,8 @@ with TemporaryDirectory() as t:
             raise AssertionError('refuse system and other Simulator users')
     link = Path(t)/'rednavi-on'
     link.symlink_to(p)
+    # No host lookup even when a deny list and an invalid on-file exist.
+    assert api['header'](Path(t), portable=True) == absent
     try:
         snapshot(link, False)
     except ValueError:
