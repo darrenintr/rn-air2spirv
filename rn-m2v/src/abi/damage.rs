@@ -442,52 +442,96 @@ mod tests {
     fn scattered_patches_match_full_copy_across_passes_and_clipped_edges() {
         const W: usize = 83;
         const H: usize = 63;
-        const PITCH: usize = 88;
-        let mut state = 0x6555_7131u32;
+        const PITCH: usize = 88 * 4;
+        const SEED: u32 = 0x6555_7131;
+        const FRAMES: usize = 24_000;
+        let mut state = SEED;
         let mut next = |n: usize| {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
             (state >> 8) as usize % n
         };
-        let mut patched = 0;
-        for frame in 0..1024 {
+        // Only the destination has padding and guard rows. No source byte is 0xff.
+        let mut initial = [0xff; PITCH * (H + 2)];
+        for row in initial[PITCH..].chunks_exact_mut(PITCH).take(H) {
+            row[..W * 4].fill(0);
+        }
+        let (mut total, mut checked, mut patched) = (0, 0, 0);
+        let mut draws = Vec::new();
+        for frame in 0..FRAMES {
             let mut p = Damage::default();
-            let mut host = [0x31313131u32; PITCH * H];
-            let mut full = host;
+            let mut full = [[0u8; W * 4]; H];
+            draws.clear();
             for draw in 0..5 + next(12) {
                 if draw % 5 == 0 {
                     p.begin(W as u32, H as u32, 1, 1);
                 }
                 let (x, y, w, h) = (next(W), next(H), 1 + next(8), 1 + next(8));
+                draws.push((x, y, w, h));
                 p.scissor(x as u64, y as u64, w as u64, h as u64);
                 p.draw();
                 p.draw();
-                for row in y..(y + h).min(H) {
-                    full[row * PITCH + x..row * PITCH + (x + w).min(W)].fill(draw as u32);
+                for row in &mut full[y..(y + h).min(H)] {
+                    row[x * 4..(x + w).min(W) * 4].fill(draw as u8 + 1);
                 }
             }
+            total += draws.len();
+            let case = || format!("seed {SEED:#x} frame {frame} draws {draws:?}");
             let bytes = p.plan();
+            assert!(p.bounds_known(), "{}", case());
             if bytes == 0 {
-                continue; // Full synchronization.
+                continue; // Over budget. Never count full synchronization as a patch.
             }
-            patched += 1;
-            assert!(bytes <= (W * H) as u64 && p.regions().len() <= MAX_REGIONS);
+            assert!(bytes <= (W * H) as u64, "{}", case());
+            assert!(p.regions().len() <= MAX_REGIONS, "{}", case());
+            let mut host = initial;
             let mut copied = 0;
             for (i, &r) in p.regions().iter().enumerate() {
-                assert!(r.right <= W as u32 && r.bottom <= H as u32);
-                assert!(!p.regions()[..i].iter().any(|old| old.touches(r)));
-                let (from, size, layout) = r.transfer((PITCH * 4) as u64);
-                let width = size[0] as usize;
+                assert!(r.x < r.right && r.y < r.bottom, "{}", case());
+                assert!(r.right <= W as u32 && r.bottom <= H as u32, "{}", case());
+                let prior = &p.regions()[..i];
+                assert!(prior.iter().all(|old| !old.touches(r)), "{}", case());
+                let (from, size, layout) = r.transfer(PITCH as u64);
+                let width = size[0] as usize * 4;
                 for row in 0..size[1] as usize {
-                    let src = (from.origin[1] as usize + row) * PITCH + from.origin[0] as usize;
-                    let dst = (layout.offset as usize + row * layout.bytes_per_row as usize) / 4;
-                    host[dst..dst + width].copy_from_slice(&full[src..src + width]);
-                    copied += width * 4;
+                    let src = &full[from.origin[1] as usize + row][from.origin[0] as usize * 4..];
+                    let dst = PITCH + layout.offset as usize + row * layout.bytes_per_row as usize;
+                    host[dst..dst + width].copy_from_slice(&src[..width]);
+                    copied += width;
                 }
             }
-            assert_eq!(copied as u64, bytes);
-            assert!(host == full, "frame {frame}");
+            let mut expected = initial;
+            for (row, pixels) in expected[PITCH..].chunks_exact_mut(PITCH).zip(&full) {
+                row[..W * 4].copy_from_slice(pixels);
+            }
+            assert_eq!(copied as u64, bytes, "{}", case());
+            if host != expected {
+                for i in 0..host.len() {
+                    assert_eq!(host[i], expected[i], "{} byte {i}", case());
+                }
+            }
+            patched += 1;
+            checked += draws.len();
         }
-        assert!(patched > 0 && patched < 1024);
+        eprintln!("seed {SEED:#x}: {checked}/{total} scissors in {patched}/{FRAMES} patches");
+        assert!(checked >= 100_000 && patched < FRAMES);
+    }
+
+    #[test]
+    fn clipped_draw_at_the_rounded_pixel_budget() {
+        // The clipped 11 x 3 draw uses exactly floor(15 * 9 / 4) pixels.
+        for (extra_pixel, bytes) in [(false, 33 * 4), (true, 0)] {
+            let mut p = Damage::default();
+            p.begin(15, 9, 1, 1);
+            p.scissor(4, 6, u64::MAX - 4, u64::MAX - 6);
+            p.draw();
+            if extra_pixel {
+                p.begin(15, 9, 1, 1);
+                p.scissor(0, 0, 1, 1);
+                p.draw();
+            }
+            assert_eq!(p.plan(), bytes);
+            assert!(p.bounds_known());
+        }
     }
 
     #[test]
@@ -538,25 +582,39 @@ mod tests {
     }
     #[test]
     fn unknown_coverage_is_sticky() {
-        for variant in 0..7 {
+        for pass in [(0, 9, 1, 1), (15, 0, 1, 1), (15, 9, 2, 1), (15, 9, 1, 0)] {
             let mut p = Damage::default();
-            p.begin(
-                1920,
-                1080,
-                if variant == 0 { 2 } else { 1 },
-                if variant == 1 { 0 } else { 1 },
-            );
-            match variant {
-                2 => p.draw(),
-                3 => p.reject(),
-                4 => p.scissor(u64::MAX, 0, 1, 1),
-                5 => p.begin(1280, 720, 1, 1),
-                6 => p.scissor(0, 0, 0, 1),
-                _ => (),
-            }
-            p.scissor(1, 1, 128, 11);
+            p.begin(pass.0, pass.1, pass.2, pass.3);
+            p.scissor(1, 1, 1, 1);
             p.draw();
-            assert_eq!(p.plan(), 0);
+            assert_eq!((p.plan(), p.bounds_known()), (0, false), "{pass:?}");
+        }
+
+        // A bad command after a known draw must also rule out later passes.
+        let invalid: &[fn(&mut Damage)] = &[
+            Damage::draw,
+            Damage::reject,
+            |p| p.begin(14, 9, 1, 1),
+            |p| p.scissor(0, 0, 0, 1),
+            |p| p.scissor(0, 0, 1, 0),
+            |p| p.scissor(1 << 32, 0, 1, 1),
+            |p| p.scissor(0, 1 << 32, 1, 1),
+            |p| p.scissor(u64::MAX, 0, 1, 1),
+            |p| p.scissor(1, 0, u64::MAX, 1),
+            |p| p.scissor(0, 1, 1, u64::MAX),
+        ];
+        for (i, invalidate) in invalid.iter().enumerate() {
+            let mut p = Damage::default();
+            p.begin(15, 9, 1, 1);
+            p.scissor(0, 0, 1, 1);
+            p.draw();
+            p.begin(15, 9, 1, 1);
+            invalidate(&mut p);
+            assert!(!p.bounds_known(), "case {i}");
+            p.begin(15, 9, 1, 1);
+            p.scissor(1, 1, 1, 1);
+            p.draw();
+            assert_eq!((p.plan(), p.bounds_known()), (0, false), "case {i}");
         }
     }
 }
