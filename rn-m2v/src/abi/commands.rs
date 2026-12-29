@@ -98,14 +98,18 @@ pub unsafe extern "C" fn rn_m2v_command_commit_async(
         commands.surfaces.invalidate();
         return fail(err, errlen, e);
     }
-    let leases = std::mem::take(&mut commands.leases);
-    let fallbacks = std::mem::take(&mut commands.surfaces.fallbacks);
-    if let Err(e) = commands
-        .commands
-        .add_completed_handler(move |_| drop((leases, fallbacks)))
-    {
-        commands.surfaces.invalidate();
-        return fail(err, errlen, format!("completion: {e}"));
+    // A handler sends retirement through the runtime's callback queue.
+    // Only register one for owners that must outlive an early handle release.
+    if !commands.leases.is_empty() || !commands.surfaces.fallbacks.is_empty() {
+        let leases = std::mem::take(&mut commands.leases);
+        let fallbacks = std::mem::take(&mut commands.surfaces.fallbacks);
+        if let Err(e) = commands
+            .commands
+            .add_completed_handler(move |_| drop((leases, fallbacks)))
+        {
+            commands.surfaces.invalidate();
+            return fail(err, errlen, format!("completion: {e}"));
+        }
     }
     match commands.commands.commit() {
         Ok(()) => 0,

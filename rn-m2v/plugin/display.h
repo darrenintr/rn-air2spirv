@@ -23,6 +23,9 @@
 @property(nonatomic, readonly) dispatch_queue_t target;
 - (instancetype)initWithTarget:(dispatch_queue_t)target;
 - (void)notify:(dispatch_block_t)callback;
+// Once a caller can use this lane, even an empty completion must
+// queue behind preceding handlers and work submitted to the target.
+- (BOOL)requiresOrderedDelivery;
 - (BOOL)insideCallback;
 @end
 

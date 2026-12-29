@@ -193,6 +193,7 @@ struct Access {
     usage: Use,
     descriptor: TextureUsage,
     zero_seed: bool,
+    refreshed: bool,
     patch_bytes: u64,
     seed: u32,
 }
@@ -301,6 +302,7 @@ impl Surfaces {
                 import: import.clone(),
                 descriptor: texture.usage,
                 zero_seed: false,
+                refreshed: false,
                 patch_bytes: 0,
                 seed: 0,
                 usage,
@@ -326,7 +328,11 @@ impl Surfaces {
             totals.usage[bin] += 1;
             totals.mirrored += 1;
             totals.zero_seed += u64::from(a.zero_seed);
-            if a.usage.needs_sync(self.render_may_write) {
+            let writes = a.usage.needs_sync(self.render_may_write);
+            if a.refreshed {
+                totals.refresh_bytes[usize::from(writes)] += a.import.buffer.length();
+            }
+            if writes {
                 if self.local {
                     totals.local += 1;
                 } else if a.patch_bytes != 0 {
@@ -402,9 +408,7 @@ impl Surfaces {
             self.add(texture, Use::Write);
             return;
         }
-        if self.list.iter().any(|a| a.import.same(import))
-            || store != 1
-            || (load != 1 && load != 2)
+        if self.list.iter().any(|a| a.import.same(import)) || store != 1 || (load != 1 && load != 2)
         {
             self.reject();
         }
@@ -582,6 +586,9 @@ impl Surfaces {
                     h.baseline = None;
                 }
                 let refresh = mirror.prepare(&a.import, seed)?;
+                // One accepted refresh request per plane and command, even
+                // if a later preflight step fails and this command retries.
+                a.refreshed |= refresh;
                 a.zero_seed = seed == 0;
                 if a.import.owner.chroma.is_some() {
                     self.x420_reused += u64::from(!refresh);
@@ -627,7 +634,11 @@ impl Surfaces {
             // host export instead of opening a user blit (which must revoke
             // damage tracking). The rotating slot always gets a FULL frame.
             if let Some((image, dst)) = &self.snapshot {
-                let place = TexturePlace { slice: 0, level: 0, origin: [0; 3] };
+                let place = TexturePlace {
+                    slice: 0,
+                    level: 0,
+                    origin: [0; 3],
+                };
                 let layout = BufferLayout {
                     offset: 0,
                     bytes_per_row: 7680,
@@ -733,7 +744,11 @@ pub unsafe extern "C" fn rn_m2v_command_plan_snapshot(
         || s.owner.chroma.is_some()
         || !s.mirror.as_ref().is_some_and(|m| m.compositor)
         || s.layout(t) != Some((1920, 1080, 7680))
-        || !c.surfaces.list.iter().any(|a| a.import.same(s) && a.usage == Use::Write)
+        || !c
+            .surfaces
+            .list
+            .iter()
+            .any(|a| a.import.same(s) && a.usage == Use::Write)
     {
         return 1;
     }
@@ -786,7 +801,9 @@ pub unsafe extern "C" fn rn_m2v_command_export_target(
         return 1;
     }
     {
-        let Some(r) = s.unaliased_root() else { return 1 };
+        let Some(r) = s.unaliased_root() else {
+            return 1;
+        };
         if (r.desc.width, r.desc.height, r.pitch, r.offset) != (1920, 1080, 7680, 0)
             || r.desc.pixel_format != PixelFormat::BGRA8Unorm
         {
@@ -968,7 +985,9 @@ mod tests {
         assert_eq!(s.patch_miss, PatchMiss::NoCandidate);
         s.reject();
         for size in [(0, 0), (1920, 1080), (1280, 720), (0, 1080)].repeat(4) {
-            assert!(s.attachment_layout(size, || panic!("late root lookup")).is_none());
+            assert!(s
+                .attachment_layout(size, || panic!("late root lookup"))
+                .is_none());
             s.damage.begin(1920, 1080, 1, 1);
             s.scissor(10, 10, 32, 32);
             s.draw();

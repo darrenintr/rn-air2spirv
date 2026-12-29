@@ -73,6 +73,7 @@ Xcode 26.5／iOS 26.5 的 0.0.63 初版僅確認主機端 `SimRenderServer` 可�
 
 - `src/abi/advanced.rs` 和 `pipeline.rs` 接收 object、mesh、tessellation、管線設定及多重採樣位置。直接和間接呼叫使用相同裝置的 runtime。
 - `arguments.rs` 和 `reflection.rs` 從函式、特化常數、參數描述和管線取得型別、索引、巢狀佈局和綁定。沒有反射資料的 metallib 可以回傳 nil。屬性和函式常數按需要讀取。
+- 每個裝置共用一份渲染及運算管線反射快取。只有明確要求反射才會查詢。最多保留 64 項，事件和名稱緩衝區每項最多 64 KiB，合計最多 512 KiB。每次呼叫重新建立回傳物件，已淘汰的項目可留到使用中的回呼完成。包含連結函式等額外設定的運算管線沿用原來的反射流程。
 - `functions.rs` 處理可見函式表、函式控制代碼和新增二進位函式。`indirect.rs` 連接間接指令的錄製、執行、重設、最佳化和複製。支援的種類仍受裝置功能約束。
 - `resources.rs` 以 runtime 記憶體區塊建立 Shared／Private heap。自動配置會追蹤在用範圍。駐留集合在 commit 之後保留資源並向 encoder 宣告使用，實體記憶體管理由 RADV 負責。
 - `tests/metal_coverage.m` 將必需和可選的協定方法、實作類別與呼叫規約核對結果寫入 `metal-coverage.json`。macOS 26.7.4 上的 30 個協定共 760 組，合併重複名稱後有 557 個 selector。這包含系統父類別的方法和明確回報不支援的入口。每個方法能否執行應另看功能測試。
@@ -136,6 +137,7 @@ bash tools/build-display.sh --sign
 - `RedNaviMTLDriver.bundle` 是 `RN_M2V_DESKTOP` 候選版，要求 RedNaviAccel2 服務和 `RedNaviMetalGate=2`。桌面版接受系統 WindowServer 映像，選用解碼版另接受 Chrome 的 GPU 輔助程序。
 - `plugin/game_client.h` 讓非 root 執行的 `/Applications/Roblox.app/Contents/MacOS/RobloxPlayer` 在 HUD 和 MetalFX 都關閉時使用 Metal。主程式須通過 Apple 簽章、識別碼 `com.roblox.RobloxPlayer` 和團隊 `2CFABCH843` 檢查。選單列及安裝程式不符合這條規則。類別註冊和建立裝置時都檢查停用和拒絕檔案。可將 App 路徑傳給 `tests/game_client.m` 編譯出的測試程式核對簽章，不會啟動遊戲。
 - `plugin/commands.m` 保留 enqueue 次序，在每個 queue 的工作序列中依序提交及等待上游，使用另一條序列執行使用者回呼。`commitAndWaitUntilSubmitted` 等待 IOSurface 發布；`waitUntilCompleted` 在回呼外也等待完成回呼。`plugin/display.m` 對 render store 和 blit 的 IOSurface 目的地去重，完成後以寫入解鎖更新 seed；不把讀取當作寫入。drawable 的三種 present 請求延到成功完成後執行。失敗不呼叫 drawable；多表面發布不是原子交易。
+- 沒有需要延後釋放的資源索引或共享副本時，上游可直接完成回收。Metal 仍會按原來的佇列交付回呼。預設佇列若從未交給用戶端，也從未排入回呼，沒有處理程式的命令可在回收時直接結束等待。自訂佇列及已交給用戶端的預設佇列保留排隊次序。
 - 預設桌面版依賴 `RedNaviAccel2` 現有的 IOSurface 主機拷貝分支來選擇顯示平面和可見區域，不自行映射顯存、申請 DCN 租約或 flip；不得和另一個直接輸出的 owner 混用。`tests/display.m` 在真實 IOSurface 上模擬 GPU fence 及 drawable，並不驗證實際 GPU、實際像素或螢幕。
 
 ### 0.0.49 桌面合成記憶體與壓力測試
@@ -152,6 +154,8 @@ WindowServer 和離屏合成測試可按需保留最多 512 MiB 的 IOSurface �
 兩個測試分別保留 32 與 66 張 1080p 紋理，再合成 12 張其他來源，逐幀檢查輸出顏色和發布種子。後者刻意耗盡新版預算，驗證回退。離屏耗時包含其他程序佔用 GPU 造成的等待，不能直接換算為桌面換幀率。
 
 WindowServer 每約 12 秒記錄一次彙總。`mirror_MiB_now_peak` 是當前與歷史最高保留量。`budget_misses` 和 `total_misses` 分別是本期與累計因預算不足放棄建立副本的次數。已存在的共享副本仍可繼續使用，判讀時也要看 `shared_copy`、`imported` 和 `host_memory` 的資料量，這些統計會重疊。`queued` 包括 GPU 計時開始前的上傳和等待。
+
+`refresh_req_MiBps_read_write` 分別統計唯讀平面和可能寫入的平面要求更新裝置副本的速率。每個命令對同一平面只計一次，按最後的讀寫用途分類。這些是已接受的邏輯請求，實際傳輸可由 runtime 合併。`host_copy_ops` 是同一期間裝置層級的 HostMemory 複製次數。兩者與傳輸量有重疊，不能相加。沒有活動或記錄空間不足時會省略這組欄位。
 
 ### 0.0.48 選用 VideoToolbox 解碼與桌面統計
 

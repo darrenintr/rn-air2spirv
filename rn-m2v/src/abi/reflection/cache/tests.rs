@@ -65,7 +65,7 @@ extern "C" fn collect(ctx: *mut c_void, meta: &Meta, name: *const u8, len: usize
 
 fn trace(
     descriptor: &RenderPipelineDescriptor,
-    cache: Option<&RenderCache>,
+    cache: Option<&ReflectionCache>,
     missing: Option<usize>,
 ) -> (Result<(), String>, [Lane; 5]) {
     let mut lanes: [Lane; 5] = Default::default();
@@ -89,8 +89,8 @@ fn trace(
 #[test]
 fn replay_matches_uncached_lanes_and_descriptor_changes() {
     let (dev, descriptor) = fixture();
-    let cache = RenderCache::default();
-    let key = dev.queried_render_descriptor_key(descriptor);
+    let cache = ReflectionCache::default();
+    let key = Key::Render(dev.queried_render_descriptor_key(descriptor));
     let expected = trace(descriptor, None, None);
     assert!(expected.0.is_ok() && !expected.1[0].is_empty());
     for i in 0..5 {
@@ -122,16 +122,16 @@ fn replay_matches_uncached_lanes_and_descriptor_changes() {
     assert!(failed.0.is_err());
     assert_eq!(trace(&changed, Some(&cache), None), failed);
     assert!(cache
-        .find(&dev.queried_render_descriptor_key(&changed))
+        .find(&Key::Render(dev.queried_render_descriptor_key(&changed)))
         .is_none());
     assert_eq!(trace(descriptor, Some(&cache), None), expected);
-    assert!(RenderCache::default().find(&key).is_none());
+    assert!(ReflectionCache::default().find(&key).is_none());
 }
 
 #[test]
 fn racing_misses_publish_one_entry_with_independent_destinations() {
     let (dev, descriptor) = fixture();
-    let cache = RenderCache::default();
+    let cache = ReflectionCache::default();
     let expected = trace(descriptor, None, None);
     let barrier = Barrier::new(3);
     std::thread::scope(|scope| {
@@ -145,7 +145,7 @@ fn racing_misses_publish_one_entry_with_independent_destinations() {
         }
     });
     assert_eq!(cache.0.lock().unwrap().len(), 1);
-    let key = dev.queried_render_descriptor_key(descriptor);
+    let key = Key::Render(dev.queried_render_descriptor_key(descriptor));
     let weak = Arc::downgrade(&cache.find(&key).unwrap());
     drop(cache);
     assert!(weak.upgrade().is_none());
@@ -154,7 +154,7 @@ fn racing_misses_publish_one_entry_with_independent_destinations() {
 #[test]
 fn callback_can_evict_its_own_response() {
     struct Context<'a> {
-        cache: &'a RenderCache,
+        cache: &'a ReflectionCache,
         calls: usize,
     }
     extern "C" fn evict(ctx: *mut c_void, _: &Meta, _: *const u8, _: usize) {
@@ -165,14 +165,16 @@ fn callback_can_evict_its_own_response() {
         }
         if ctx.calls == 0 {
             for i in 0..MAX_RESPONSES {
-                ctx.cache
-                    .publish(PipelineKey::new([i as u8; 32]), Events::default());
+                ctx.cache.publish(
+                    Key::Render(PipelineKey::new([i as u8; 32])),
+                    Events::default(),
+                );
             }
         }
         ctx.calls += 1;
     }
     let (dev, d) = fixture();
-    let cache = RenderCache::default();
+    let cache = ReflectionCache::default();
     let mut ctx = Context {
         cache: &cache,
         calls: 0,
@@ -188,7 +190,9 @@ fn callback_can_evict_its_own_response() {
     ctx.calls = 0;
     cache.render(dev, d, &sink).unwrap();
     assert_eq!(ctx.calls, expected);
-    assert!(cache.find(&dev.queried_render_descriptor_key(d)).is_none());
+    assert!(cache
+        .find(&Key::Render(dev.queried_render_descriptor_key(d)))
+        .is_none());
 }
 
 #[test]
@@ -196,7 +200,7 @@ fn storage_limits_do_not_shorten_the_visitor_budget() {
     extern "C" fn count(ctx: *mut c_void, _: &Meta, _: *const u8, _: usize) {
         unsafe { *ctx.cast::<usize>() += 1 };
     }
-    let cache = RenderCache::default();
+    let cache = ReflectionCache::default();
     let mut count_seen = 0usize;
     let mut events = Events::default();
     let mut writer = Writer {
@@ -211,15 +215,15 @@ fn storage_limits_do_not_shorten_the_visitor_budget() {
     assert!(writer.emit(Meta::default(), "a").is_none());
     assert_eq!(count_seen, 65536);
     assert!(events.overflow);
-    cache.publish(PipelineKey::new([42; 32]), events);
+    cache.publish(Key::Render(PipelineKey::new([42; 32])), events);
     assert!(cache.0.lock().unwrap().is_empty());
 }
 
 #[test]
 fn tiny_responses_grow_on_demand_and_evict_by_entry_count() {
-    let cache = RenderCache::default();
+    let cache = ReflectionCache::default();
     assert_eq!(cache.0.lock().unwrap().capacity(), 0);
-    let key = |i: usize| PipelineKey::new([i as u8; 32]);
+    let key = |i: usize| Key::Render(PipelineKey::new([i as u8; 32]));
     for i in 0..MAX_RESPONSES {
         let mut events = Events::default();
         events.push(Meta::default(), "b");
@@ -253,8 +257,8 @@ fn a_large_response_evicts_multiple_entries_without_invalidating_a_replay() {
         events
     }
 
-    let key = |i: usize| PipelineKey::new([i as u8; 32]);
-    let cache = RenderCache::default();
+    let key = |i: usize| Key::Render(PipelineKey::new([i as u8; 32]));
+    let cache = ReflectionCache::default();
     let small = MAX_TOTAL / MAX_RESPONSES;
     let evictions = MAX_PAYLOAD / small;
     assert!(evictions > 1);
@@ -284,10 +288,13 @@ fn a_large_response_evicts_multiple_entries_without_invalidating_a_replay() {
         assert!(cache.find(&key(i)).is_none());
     }
     let mut lanes: [Lane; 5] = Default::default();
-    held.replay(&ReflectionSink {
-        callback: Some(collect),
-        lanes: lanes.each_mut().map(|v| std::ptr::from_mut(v).cast()),
-    })
+    held.replay(
+        &ReflectionSink {
+            callback: Some(collect),
+            lanes: lanes.each_mut().map(|v| std::ptr::from_mut(v).cast()),
+        },
+        5,
+    )
     .unwrap();
     assert_eq!(lanes[0].len(), 1);
     assert_eq!(
@@ -298,3 +305,6 @@ fn a_large_response_evicts_multiple_entries_without_invalidating_a_replay() {
     drop(held);
     assert!(weak.upgrade().is_none());
 }
+
+#[path = "compute_tests.rs"]
+mod compute_tests;

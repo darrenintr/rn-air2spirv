@@ -421,9 +421,10 @@ pub unsafe extern "C" fn rn_m2v_compute_configured(
                 desc.threadgroup_size_is_multiple_of_execution_width = k.multiple != 0;
                 desc.support_adding_binary_functions = k.add_binary != 0;
                 if k.reflection.requested() {
-                    k.reflection.compute(
-                        desc.reflection(&metal2vulkan::Budget::standard())
-                            .map_err(|e| e.to_string())?,
+                    device.pipeline_reflections.compute(
+                        device.device.translator(),
+                        &desc,
+                        &k.reflection,
                     )?;
                 }
             }
@@ -747,7 +748,7 @@ pub unsafe extern "C" fn rn_m2v_render_configured(
                 attach(f, &g.links[1])?;
             }
             if g.reflection.requested() {
-                device.render_reflections.render(
+                device.pipeline_reflections.render(
                     device.device.translator(),
                     &descriptor,
                     &g.reflection,

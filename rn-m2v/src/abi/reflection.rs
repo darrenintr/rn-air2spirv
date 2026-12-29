@@ -4,8 +4,8 @@ use super::*;
 use metal2vulkan::{reflection::*, Budget};
 
 mod cache;
-pub(super) use cache::RenderCache;
 use cache::Events;
+pub(super) use cache::ReflectionCache;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

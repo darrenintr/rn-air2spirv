@@ -10,6 +10,9 @@ pub(super) struct SurfacesUsed {
     pub mirrored: u64,
     pub zero_seed: u64,
     pub requested: u64,
+    // Logical mirror refresh requests for read-only and potential writer
+    // planes. The runtime can coalesce these with other copy-ins.
+    pub refresh_bytes: [u64; 2],
     pub avoided: u64,
     pub patches: u64,
     pub patch_bytes: u64,
@@ -35,6 +38,7 @@ struct Totals {
     shared_copy: u64,
     imported: u64,
     host_memory: u64,
+    host_copies: u64,
     submit_ns: u64,
     lock_ns: u64,
     handler_ns: u64,
@@ -51,6 +55,7 @@ impl Totals {
     // once per interval. Histogram bucket 13 starts at 2^13 microseconds.
     fn read(device: &Device) -> Self {
         let m = device.counters().metrics();
+        let host = m.over(metal2vulkan_runtime::OverCause::HostMemory);
         let (reserved, peak, limit_misses) = surfaces::occupancy();
         Self {
             timed: m.gpu_run.iter().sum(),
@@ -63,7 +68,8 @@ impl Totals {
             upload: m.managed_bytes_captured,
             shared_copy: m.over_copy_bytes_shared,
             imported: m.over_copy_bytes_imported,
-            host_memory: m.over(metal2vulkan_runtime::OverCause::HostMemory).bytes,
+            host_memory: host.bytes,
+            host_copies: host.copies,
             submit_ns: m.submit_call_nanos,
             lock_ns: m.queue_lock_wait_nanos,
             handler_ns: m.gpu_end_to_handler_nanos,
@@ -159,6 +165,15 @@ impl Pacing {
             let extra = format!(
                 " patch_miss_root_complex_pending_clear_alias_seed_bounds_area={root}/{complex}/{pending}/{clear}/{alias}/{seed}/{bounds}/{area}"
             );
+            if msg.len() + extra.len() < capacity {
+                msg.push_str(&extra);
+            }
+        }
+        let copies = current.host_copies.saturating_sub(prior.host_copies);
+        if s.refresh_bytes != [0; 2] || copies != 0 {
+            let [reads, writes] = s.refresh_bytes.map(rate);
+            let extra =
+                format!(" refresh_req_MiBps_read_write={reads}/{writes} host_copy_ops={copies}");
             if msg.len() + extra.len() < capacity {
                 msg.push_str(&extra);
             }
@@ -259,6 +274,31 @@ mod tests {
         );
         assert!(full.len() < 768);
         assert_eq!(report(full.len()), initial);
+        assert_eq!(report(full.len() + 1), full);
+    }
+
+    #[test]
+    fn refresh_requests_and_host_copy_counts_fit_as_one_optional_suffix() {
+        let report = |capacity| {
+            let mut p = Pacing::default();
+            p.previous.host_copies = 3;
+            p.surfaces.refresh_bytes = [36 << 20, 12 << 20];
+            p.surfaces.patch_misses[0] = 2;
+            let snapshot = || Totals {
+                host_copies: 8,
+                ..Totals::default()
+            };
+            assert!(p.note(1, capacity, || panic!()).is_none());
+            let first = p.note(INTERVAL_NS + 1, capacity, snapshot).unwrap();
+            let second = p.note(2 * INTERVAL_NS + 1, capacity, snapshot).unwrap();
+            assert!(!second.contains("refresh_req_") && !second.contains("host_copy_ops"));
+            first
+        };
+        let full = report(768);
+        let (prior, rest) = full.split_once(" refresh_req_").unwrap();
+        assert!(prior.contains(" patch_miss_"));
+        assert_eq!(rest, "MiBps_read_write=3/1 host_copy_ops=5");
+        assert_eq!(report(full.len()), prior);
         assert_eq!(report(full.len() + 1), full);
     }
 

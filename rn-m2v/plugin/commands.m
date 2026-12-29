@@ -860,6 +860,10 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
            !rn_m2v_command_keep_local(_handle, _localOutput.handle);
 #endif
 }
+- (void)rnFinishDelivery {
+    @synchronized (self) { _delivered = YES; }
+    if (_completed) dispatch_group_leave(_completed);
+}
 - (void)rnRetireSubmitted:(BOOL)submitted {
     if (submitted) [self rnAwaitRetirement];
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
@@ -911,12 +915,15 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
     if (retired && !self.error) rnObserveDisplay(_times,retired,rnTime());
 #endif
     resources = nil;
-    [_callbacks notify:^{
-        if (first) first((id)self);
-        for (MTLCommandBufferHandler handler in handlers) handler((id)self);
-        @synchronized (self) { self->_delivered = YES; }
-        if (self->_completed) dispatch_group_leave(self->_completed);
-    }];
+    if (!first && ![_callbacks requiresOrderedDelivery]) {
+        [self rnFinishDelivery];
+    } else {
+        [_callbacks notify:^{
+            if (first) first((id)self);
+            for (MTLCommandBufferHandler handler in handlers) handler((id)self);
+            [self rnFinishDelivery];
+        }];
+    }
 #ifdef RN_M2V_DESKTOP
     if (submitted && !self.error) reportPacing(_queue, _handle);
 #endif

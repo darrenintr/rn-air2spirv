@@ -20,6 +20,10 @@ pub(crate) struct CommandLeases(Vec<Lease>);
 impl CommandLeases {
     const SMALL_SET: usize = 32;
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     #[inline]
     pub fn hold(&mut self, lease: &Lease) {
         let held = &self.0;
@@ -77,6 +81,11 @@ impl Pool {
 
     // Pipeline numbering uses the same pool as explicit sampler states.
     pub fn number(&self, count: usize, owner: &mut Option<Lease>) -> Result<Vec<u32>, Error> {
+        // The runtime also calls this for pipelines without numbered samplers.
+        if count == 0 {
+            *owner = None;
+            return Ok(Vec::new());
+        }
         let lease = self.reserve(count)?;
         let ids = lease.ids.clone();
         *owner = Some(lease);
@@ -120,15 +129,31 @@ mod tests {
     }
 
     #[test]
+    fn pipelines_without_numbered_samplers_need_no_lease() {
+        let pool = Pool(Arc::new(Mutex::new(vec![3])));
+        let mut owner = Some(pool.one().unwrap());
+        let mut command = CommandLeases::default();
+        command.hold_optional(&owner);
+        assert!(pool.number(0, &mut owner).unwrap().is_empty());
+        assert!(owner.is_none());
+        // Replacing a pipeline cannot release another command's last owner.
+        assert!(pool.one().is_err());
+        drop(command);
+        assert_eq!(pool.one().unwrap().index(), 3);
+    }
+
+    #[test]
     fn repeated_bindings_keep_slots_until_each_command_retires() {
         let pool = Pool(Arc::new(Mutex::new((1..=8).collect())));
         let handles: Vec<_> = (0..8).map(|_| pool.one().unwrap()).collect();
         let mut first = CommandLeases::default();
         first.hold_optional(&None);
+        assert!(first.is_empty());
         for lease in handles[..4].iter().cycle().take(1024) {
             first.hold(lease);
         }
         assert_eq!(first.0.len(), 4);
+        assert!(!first.is_empty());
         // Numeric IDs can coincide across sampler and texture pools.
         let other = Pool(Arc::new(Mutex::new(vec![handles[0].index()])));
         first.hold(&other.one().unwrap());
@@ -142,6 +167,7 @@ mod tests {
         let id = handles[0].index();
         second.hold_optional(&Some(handles[0].clone()));
         let retiring = std::mem::take(&mut first);
+        assert!(first.is_empty() && !retiring.is_empty());
         drop(handles);
         assert!(pool.one().is_err());
         drop(retiring);

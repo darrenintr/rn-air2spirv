@@ -1,5 +1,6 @@
 #import "display.h"
 #include <math.h>
+#include <stdatomic.h>
 
 static NSError *publicationError(NSString *message, NSInteger code) {
     return [NSError errorWithDomain:@"rn-m2v.display" code:code
@@ -184,11 +185,15 @@ static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode
 @end
 
 @implementation RNM2VCallbacks {
-    dispatch_queue_t _delivery;
+    dispatch_queue_t _delivery, _target;
+    // Sticky even after a callback returns. A client can enqueue work
+    // directly on any target it has already obtained.
+    atomic_bool _active;
     char _key;
 }
 - (instancetype)initWithTarget:(dispatch_queue_t)target {
     if ((self = [super init])) {
+        atomic_init(&_active, target != nil);
         // Never retarget a running queue. A serial child also preserves handler
         // order when the compositor supplies a concurrent target.
         _delivery = dispatch_queue_create_with_target("org.rednavi.m2v.callbacks",
@@ -204,10 +209,20 @@ static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode
 - (void)dealloc {
     if (_target) dispatch_queue_set_specific(_target, &_key, NULL, NULL);
 }
+- (dispatch_queue_t)target {
+    atomic_store_explicit(&_active, true, memory_order_release);
+    return _target;
+}
 - (void)notify:(dispatch_block_t)callback {
+    if (!atomic_load_explicit(&_active, memory_order_relaxed))
+        atomic_store_explicit(&_active, true, memory_order_release);
     dispatch_async(_delivery, ^{ @autoreleasepool { callback(); } });
 }
+- (BOOL)requiresOrderedDelivery {
+    return atomic_load_explicit(&_active, memory_order_acquire);
+}
 - (BOOL)insideCallback {
+    if (!atomic_load_explicit(&_active, memory_order_acquire)) return NO;
     return dispatch_get_specific(&_key) == &_key ||
            (_target == dispatch_get_main_queue() && [NSThread isMainThread]);
 }

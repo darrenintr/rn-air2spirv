@@ -155,6 +155,51 @@ static void handlerRegistrationTest(void) {
     }
 }
 
+// Even a buffer without its own handlers drains earlier work in the same
+// lane. Include direct use of the default target returned to a client.
+static void emptyCompletionOrderTest(void) {
+    for (int mode = 0; mode < 5; ++mode) {
+        RedNaviM2VQueue *queue = [RedNaviM2VQueue new];
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+        dispatch_semaphore_t release = dispatch_semaphore_create(0);
+        dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_block_t hold = ^{
+            dispatch_semaphore_signal(entered);
+            CHECK(!dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC)));
+        };
+        if (mode < 3) {
+            TestCommand *earlier = command(queue);
+            id<MTLCommandBuffer> cb = (id)earlier;
+            if (mode == 0) [cb addScheduledHandler:^(id<MTLCommandBuffer> b) { hold(); }];
+            if (mode == 1) [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { hold(); }];
+            CHECK([earlier commitAndWaitUntilSubmitted]);
+            if (mode == 2) [cb addScheduledHandler:^(id<MTLCommandBuffer> b) { hold(); }];
+        } else {
+            dispatch_queue_t target;
+            if (mode == 3) target = queue.completionQueue;
+            else {
+                target = dispatch_queue_create("test.external", DISPATCH_QUEUE_SERIAL);
+                queue.completionQueue = target;
+            }
+            dispatch_async(target, hold);
+        }
+        CHECK(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+        TestCommand *later = command(queue);
+        CHECK([later commitAndWaitUntilSubmitted]);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(waiting);
+            [(id<MTLCommandBuffer>)later waitUntilCompleted];
+            dispatch_semaphore_signal(done);
+        });
+        CHECK(!dispatch_semaphore_wait(waiting, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+        CHECK(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_MSEC)));
+        dispatch_semaphore_signal(release);
+        CHECK(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+        CHECK(later.waits == 1 && !later.error);
+    }
+}
+
 static void compositorQueueTest(void) {
     static char key;
     static int first, second;
@@ -498,6 +543,7 @@ int main(void) {
         samplePositionsTest();
         handlerRegistrationTest();
         concurrentWaitsTest();
+        emptyCompletionOrderTest();
         compositorQueueTest();
         orderedTicketsTest();
         discardedTicketsTest();
