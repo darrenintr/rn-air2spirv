@@ -195,6 +195,38 @@ struct Access {
     seed: u32,
 }
 
+// First gate that prevented a region export. Only full mirrored exports
+// increment a counter, so a successful patch or a local writer has no miss.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum PatchMiss {
+    #[default]
+    NoCandidate,
+    Complex,
+    Pending,
+    Clear,
+    AliasOrLocal,
+    Baseline,
+    UnknownBounds,
+    OverBudget,
+}
+
+impl PatchMiss {
+    fn output(clear: bool, alias_or_local: bool, can_patch: bool, bounds_known: bool) -> Self {
+        if clear {
+            Self::Clear
+        } else if alias_or_local {
+            Self::AliasOrLocal
+        } else if !can_patch {
+            Self::Baseline
+        } else if !bounds_known {
+            Self::UnknownBounds
+        } else {
+            Self::OverBudget
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Surfaces {
     list: Vec<Access>,
@@ -206,6 +238,7 @@ pub(super) struct Surfaces {
     native: Option<(SurfaceBinding, Buffer)>,
     snapshot: Option<(Texture, Buffer)>,
     complex: bool,
+    patch_miss: PatchMiss,
     multiple_passes: bool,
     clear: bool,
     queue: u64,
@@ -305,6 +338,8 @@ impl Surfaces {
                     }
                 } else {
                     totals.requested += a.import.buffer.length();
+                    let n = &mut totals.patch_misses[self.patch_miss as usize];
+                    *n = n.saturating_add(1);
                 }
             } else if a.usage == Use::RenderBinding {
                 totals.avoided += a.import.buffer.length();
@@ -319,14 +354,38 @@ impl Surfaces {
         }
     }
 
+    // Once another pass has ruled out a sole writer, a root lookup cannot
+    // restore it. The caller still records the write and holds any fallback.
+    fn attachment_layout(
+        &mut self,
+        size: (u32, u32),
+        lookup: impl FnOnce() -> Option<(u32, u32, u64)>,
+    ) -> Option<(u32, u32, u64)> {
+        if self.complex {
+            self.patch_miss = PatchMiss::Complex;
+            return None;
+        }
+        lookup().filter(|&(w, h, _)| size == (0, 0) || size == (w, h))
+    }
+
+    pub(super) fn attachment(&mut self, texture: &TextureHandle, load: u32, store: u32) {
+        self.attachment_sized(texture, load, store, (0, 0));
+    }
+
     // Only consecutive LOAD/STORE passes on the exact same cached root
     // can extend the damage. Reads of that root and other writers reject it.
-    pub(super) fn attachment(&mut self, texture: &TextureHandle, load: u32, store: u32) {
+    pub(super) fn attachment_sized(
+        &mut self,
+        texture: &TextureHandle,
+        load: u32,
+        store: u32,
+        size: (u32, u32),
+    ) {
         let Some(import) = &texture.shared_host else {
             self.reject();
             return;
         };
-        let Some((w, h, pitch)) = import.layout(texture) else {
+        let Some((w, h, pitch)) = self.attachment_layout(size, || import.layout(texture)) else {
             self.record(texture, true);
             return;
         };
@@ -431,6 +490,9 @@ impl Surfaces {
             return Ok(());
         }
         let single = self.sole_writer();
+        if !single && self.target.is_some() {
+            self.patch_miss = PatchMiss::Complex;
+        }
         if self.local && (!single || self.multiple_passes) {
             return Err("exclusive output changed after admission".into());
         }
@@ -450,9 +512,11 @@ impl Surfaces {
                 return Err("exclusive output acquired an alias".into());
             }
             let mut pending = false;
-            if let Some(prev) = h.latest.clone() {
+            // The history guard already keeps this generation alive. Only
+            // a pending dependency needs to outlive the guard.
+            if let Some(prev) = &h.latest {
                 match prev.command.status() {
-                    CommandBufferStatus::Completed if prev.succeeded() => {}
+                    CommandBufferStatus::Completed if prev.succeeded_after_completed() => {}
                     CommandBufferStatus::Committed | CommandBufferStatus::Scheduled => {
                         if !handoff::may_chain(
                             self.queue,
@@ -463,13 +527,14 @@ impl Surfaces {
                             return Err("IOSurface changed while ordering submissions".into());
                         }
                         pending = true;
-                        parents.push(prev);
+                        parents.push(prev.clone());
                     }
                     _ => {
-                        h.latest = None;
+                        let failed = h.latest.take();
                         h.local = false;
                         h.baseline = None;
                         h.lost = Some(mirror.seen.swap(UNKNOWN, Ordering::AcqRel) as u32);
+                        drop(failed);
                     }
                 }
             }
@@ -484,6 +549,9 @@ impl Surfaces {
                 // and writers must use the producer's GPU bytes, even at seed 0.
                 self.chained += 1;
                 a.seed = mirror.seen.load(Ordering::Acquire) as u32;
+                if output {
+                    self.patch_miss = PatchMiss::Pending;
+                }
                 continue;
             }
             let seed = (mirror.read)(a.import.owner.surface_ctx as *mut c_void);
@@ -512,11 +580,19 @@ impl Surfaces {
                     self.x420_refreshed += u64::from(refresh);
                 }
             }
-            if output
-                && !self.local
-                && handoff::can_patch(h.baseline, seed, h.local, pending, aliased)
-            {
-                a.patch_bytes = self.damage.plan();
+            if output && !self.local {
+                let allowed = handoff::can_patch(h.baseline, seed, h.local, pending, aliased);
+                if allowed {
+                    a.patch_bytes = self.damage.plan();
+                }
+                if a.patch_bytes == 0 {
+                    self.patch_miss = PatchMiss::output(
+                        self.clear,
+                        h.local || aliased,
+                        allowed,
+                        self.damage.bounds_known(),
+                    );
+                }
             }
         }
         let writes = || {
@@ -589,6 +665,13 @@ impl Surfaces {
         self.flight.as_ref().is_none_or(|f| f.succeeded())
     }
 
+    // prepare cloned the command buffer whose status the caller checked.
+    pub(super) fn succeeded_after_completed(&self) -> bool {
+        self.flight
+            .as_ref()
+            .is_none_or(|f| f.succeeded_after_completed())
+    }
+
     pub(super) fn invalidate(&self) {
         // A failed preflight must not erase another command's pending
         // generation. Only the writer that installed a flight can revoke it.
@@ -647,11 +730,11 @@ pub unsafe extern "C" fn rn_m2v_command_plan_snapshot(
     {
         return 1;
     }
+    if !s
+        .unaliased_root()
+        .is_some_and(|r| r.desc.pixel_format == PixelFormat::BGRA8Unorm)
     {
-        let root = s.root.lock().unwrap_or_else(|e| e.into_inner());
-        if !root.as_ref().is_some_and(|r| r.desc.pixel_format == PixelFormat::BGRA8Unorm) {
-            return 1;
-        }
+        return 1;
     }
     c.leases.hold_optional(&t.lease);
     c.surfaces.snapshot = Some((t.texture.clone(), b.buffer.clone()));
@@ -696,8 +779,7 @@ pub unsafe extern "C" fn rn_m2v_command_export_target(
         return 1;
     }
     {
-        let root = s.root.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(r) = root.as_ref() else { return 1 };
+        let Some(r) = s.unaliased_root() else { return 1 };
         if (r.desc.width, r.desc.height, r.pitch, r.offset) != (1920, 1080, 7680, 0)
             || r.desc.pixel_format != PixelFormat::BGRA8Unorm
         {
@@ -780,6 +862,106 @@ pub unsafe extern "C" fn rn_m2v_command_surface_published(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_implicit_or_exact_target_dimensions_pass_one_layout_check() {
+        let mut s = Surfaces::default();
+        let root = Some((1920, 1080, 7680));
+        for w in [0, 1919, 1920, 1921] {
+            for h in [0, 1079, 1080, 1081] {
+                let size = (w, h);
+                let expected = matches!(size, (0, 0) | (1920, 1080));
+                let mut calls = 0;
+                let found = s.attachment_layout(size, || {
+                    calls += 1;
+                    root
+                });
+                assert_eq!(calls, 1);
+                assert_eq!(found, if expected { root } else { None });
+                assert_eq!(s.attachment_layout(size, || None), None);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_pass_skips_root_lookup_without_reopening_local_or_patch_paths() {
+        let mut s = Surfaces::default();
+        let layout = Some((1920, 1080, 7680));
+        assert_eq!(s.attachment_layout((0, 0), || layout), layout);
+        assert_eq!(s.patch_miss, PatchMiss::NoCandidate);
+        s.reject();
+        for size in [(0, 0), (1920, 1080), (1280, 720), (0, 1080)].repeat(4) {
+            assert!(s.attachment_layout(size, || panic!("late root lookup")).is_none());
+            s.damage.begin(1920, 1080, 1, 1);
+            s.scissor(10, 10, 32, 32);
+            s.draw();
+            assert!(!s.sole_writer());
+            assert_eq!(s.damage.plan(), 0);
+            assert_eq!(s.patch_miss, PatchMiss::Complex);
+        }
+    }
+
+    #[test]
+    fn full_export_reports_the_gate_that_refused_the_patch() {
+        use PatchMiss::*;
+        assert_eq!(PatchMiss::output(true, false, false, false), Clear);
+        assert_eq!(PatchMiss::output(false, true, false, true), AliasOrLocal);
+        for seed in [0, 8] {
+            let allowed = handoff::can_patch(Some(7), seed, false, false, false);
+            assert_eq!(PatchMiss::output(false, false, allowed, true), Baseline);
+        }
+        let mut d = damage::Damage::default();
+        d.begin(128, 128, 1, 1);
+        assert_eq!(
+            PatchMiss::output(false, false, true, d.bounds_known()),
+            UnknownBounds
+        );
+        for (x, y) in [(0, 0), (96, 0), (0, 96), (96, 96), (48, 48)] {
+            d.scissor(x, y, 32, 32);
+            d.draw();
+        }
+        assert_eq!(d.plan(), 0);
+        assert_eq!(
+            PatchMiss::output(false, false, true, d.bounds_known()),
+            OverBudget
+        );
+        d.reject();
+        assert!(!d.bounds_known());
+    }
+
+    // Model only the uncontended layout lock and lease check avoided after
+    // rejection. There is no device, command submission or pixel copy here.
+    #[test]
+    #[ignore = "isolated CPU timing"]
+    fn measure_rejected_layout_lookup() {
+        use std::{hint::black_box, time::Instant};
+        let lease = Arc::new(());
+        let root = Mutex::new((lease.clone(), (1920, 1080, 7680)));
+        let lookup = || {
+            let r = root.lock().unwrap();
+            Arc::ptr_eq(&r.0, &lease).then_some(r.1)
+        };
+        let mut s = Surfaces::default();
+        s.reject();
+        let mut samples = [[0; 9]; 2];
+        for i in 0..9 {
+            for k in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                for _ in 0..500_000 {
+                    black_box(if k == 0 {
+                        lookup()
+                    } else {
+                        black_box(&mut s).attachment_layout((0, 0), lookup)
+                    });
+                }
+                samples[k][i] = start.elapsed().as_nanos();
+            }
+        }
+        for (label, mut times) in ["lookup", "rejected"].into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!("{label} {:.2} ns/attachment", times[4] as f64 / 500_000.);
+        }
+    }
 
     #[test]
     fn two_planes_refresh_independently_and_retry_unknown_or_failed_versions() {

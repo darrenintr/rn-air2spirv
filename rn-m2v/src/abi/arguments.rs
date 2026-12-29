@@ -24,7 +24,8 @@ pub struct Layout {
 enum Lookup {
     Dense(u32),
     Ordered,
-    Array,
+    // A single array (pitch 0) or equally spaced sets of flat arguments.
+    Arrays(u32),
     Scan,
 }
 
@@ -33,8 +34,10 @@ impl Lookup {
         let Some(first) = members.first() else {
             return Self::Scan;
         };
+        let pitch = members.get(1).map_or(0, |m| m.id.saturating_sub(first.id));
         let mut end = u64::from(first.id);
-        let mut dense = true;
+        let mut expected = end;
+        let mut regular = pitch != 0 || members.len() == 1;
         for m in members {
             let start = u64::from(m.id);
             if start < end {
@@ -42,13 +45,18 @@ impl Lookup {
                 return Self::Scan;
             }
             let width = u64::from(m.count) * u64::from(m.ids_per_element.max(1));
-            dense &= start == end && width == 1 && m.ty != Kind::Struct;
+            regular &= start == expected
+                && m.ty != Kind::Struct
+                && m.ids_per_element <= 1
+                && m.count != 0
+                && (pitch == 0 || m.count <= pitch);
+            expected = start + u64::from(pitch);
             end = start + width; // One u32 plus the product of two u32s fits.
         }
-        if dense {
+        if regular && pitch == 1 {
             Self::Dense(first.id)
-        } else if members.len() == 1 && first.ids_per_element <= 1 && first.ty != Kind::Struct {
-            Self::Array
+        } else if regular {
+            Self::Arrays(pitch)
         } else if members.len() >= 64 {
             // Partitioning a short list costs more than a reverse scan.
             Self::Ordered
@@ -64,6 +72,9 @@ impl Layout {
         Box::into_raw(Box::new(Self { raw, lookup }))
     }
 
+    // Keep the strategy dispatch in the C entry points. The recursive scan
+    // stays out of line so fallback layouts still make only one resolver call.
+    #[inline(always)]
     fn place(&self, i: u64) -> Option<(&ArgumentMember, u64)> {
         let members = &self.raw.members;
         match self.lookup {
@@ -78,8 +89,14 @@ impl Layout {
                 // struct fields and byte arithmetic in the regular resolver.
                 place(&members[end.checked_sub(1)?..end], i)
             }
-            Lookup::Array => {
-                let m = members.first()?;
+            Lookup::Arrays(pitch) => {
+                let first = members.first()?;
+                let m = if pitch == 0 {
+                    first
+                } else {
+                    let index = i.checked_sub(u64::from(first.id))? / u64::from(pitch);
+                    members.get(usize::try_from(index).ok()?)?
+                };
                 let element = i.checked_sub(u64::from(m.id))?;
                 if element >= u64::from(m.count) {
                     return None;
@@ -258,11 +275,11 @@ mod tests {
     fn lookup_matches_scan_for_sparse_dense_overlapping_and_wide_ids() {
         for (raw, strategy) in [
             (textures(32, 5, 1, 1), Lookup::Dense(5)),
-            (textures(64, 7, 5, 3), Lookup::Ordered),
+            (textures(64, 7, 5, 3), Lookup::Arrays(5)),
             (textures(12, 4, 2, 5), Lookup::Scan),
             (textures(4, 1, 0, 1), Lookup::Scan),
             (textures(2, u32::MAX - 1, 1, 1), Lookup::Dense(u32::MAX - 1)),
-            (textures(1, u32::MAX, 0, u32::MAX), Lookup::Array),
+            (textures(1, u32::MAX, 0, u32::MAX), Lookup::Arrays(0)),
         ] {
             let l = layout(raw);
             assert_eq!(l.lookup, strategy);
@@ -279,6 +296,31 @@ mod tests {
         let l = layout(raw);
         assert_eq!(l.lookup, Lookup::Scan);
         compare(&l, 0..20);
+        let mut varied = textures(64, 0, 5, 3);
+        varied.members[12].id += 1;
+        let l = layout(varied);
+        assert_eq!(l.lookup, Lookup::Ordered);
+        compare(&l, 0..330);
+    }
+
+    #[test]
+    fn array_pitch_respects_individual_lengths_and_final_overhang() {
+        let mut raw = textures(4, 4, 5, 5);
+        raw.members[1].count = 1;
+        raw.members[1].ids_per_element = 0;
+        raw.members[2].stride = 0;
+        let l = layout(raw.clone());
+        assert_eq!(l.lookup, Lookup::Arrays(5));
+        compare(&l, 0..32);
+        // A final array can extend past the otherwise regular spacing.
+        raw.members[3].count = 8;
+        raw.encoded_length += 24;
+        let l = layout(raw);
+        assert_eq!(l.lookup, Lookup::Scan);
+        compare(&l, 0..32);
+        let l = layout(textures(2, 0, u32::MAX, 3));
+        let max = u64::from(u32::MAX);
+        compare(&l, (0..4).chain(max - 1..=max + 4).chain([u64::MAX]));
     }
 
     #[test]
@@ -355,11 +397,23 @@ mod tests {
             (16, 5, 3),
             (32, 5, 3),
             (64, 5, 3),
+            (4, 0, 3),
+            (16, 0, 3),
+            (64, 0, 3),
             (64, 2, 3),
         ] {
-            let l = layout(textures(n, 0, step, count));
-            let ids: Vec<_> = (0..n)
-                .flat_map(|m| (0..count).map(move |j| u64::from(m * step + j)))
+            let mut raw = textures(n, 0, step, count);
+            if step == 0 {
+                for (i, m) in raw.members.iter_mut().enumerate() {
+                    m.id = (i * 5 + i / 3) as u32;
+                }
+            }
+            let l = layout(raw);
+            let ids: Vec<_> = l
+                .raw
+                .members
+                .iter()
+                .flat_map(|m| (0..m.count).map(move |j| u64::from(m.id + j)))
                 .collect();
             compare(&l, ids.iter().copied());
             type Offset<T> = unsafe extern "C" fn(*const T, u64, u32) -> u64;

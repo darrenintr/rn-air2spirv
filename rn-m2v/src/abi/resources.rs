@@ -108,66 +108,82 @@ impl HostImportCache {
             old.retry_x420 = false;
         })
     }
+}
 
-    fn sweep(&mut self) {
-        self.live.retain(|_, weak| weak.strong_count() > 0);
-        let mut i = 0;
-        while i < self.recent.len() {
-            let evict = Arc::strong_count(&self.recent[i].shared) == 1
-                && self.recent[i].shared.is_sole_owner();
-            if evict {
-                if let Some(old) = self.recent.remove(i) {
-                    self.recent_bytes = self.recent_bytes.saturating_sub(old.key.len);
-                    self.live.remove(&old.key);
-                }
-            } else {
-                i += 1;
-            }
-        }
-        while self.recent.len() > HOST_CACHE_MAX_ENTRIES || self.recent_bytes > HOST_CACHE_MAX_BYTES
-        {
-            if let Some(old) = self.recent.pop_front() {
-                self.recent_bytes = self.recent_bytes.saturating_sub(old.key.len);
-                if Arc::strong_count(&old.shared) == 1 {
-                    self.live.remove(&old.key);
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn evict_surface_mismatch(&mut self, key: HostImportKey) {
+impl<T> HostImportCache<T> {
+    // A remapped surface must lose both its old lookup and its LRU retain.
+    // Check idle owners once per locked lookup, before x420 reclamation.
+    fn prune(&mut self, incoming: Option<HostImportKey>, sole_owner: impl Fn(&T) -> bool) {
+        let stale = |k: &HostImportKey| {
+            incoming.is_some_and(|new| new.surface_id == k.surface_id && new != *k)
+        };
         self.live
-            .retain(|k, _| k.surface_id != key.surface_id || *k == key);
-        let mut i = 0;
-        while i < self.recent.len() {
-            if self.recent[i].key.surface_id == key.surface_id && self.recent[i].key != key {
-                if let Some(old) = self.recent.remove(i) {
-                    self.recent_bytes = self.recent_bytes.saturating_sub(old.key.len);
+            .retain(|key, weak| !stale(key) && weak.strong_count() != 0);
+        self.recent.retain(|entry| {
+            if !stale(&entry.key) {
+                if Arc::strong_count(&entry.shared) != 1 || !sole_owner(&entry.shared) {
+                    return true;
                 }
-            } else {
-                i += 1;
+                self.live.remove(&entry.key);
             }
-        }
+            self.recent_bytes -= entry.key.len;
+            false
+        });
     }
 
-    fn touch_recent(&mut self, key: HostImportKey, shared: &Arc<SharedHostImport>) {
-        if key.len > HOST_CACHE_MAX_BYTES / 2 {
+    fn touch_recent(&mut self, key: HostImportKey, shared: &Arc<T>) {
+        if key.len > HOST_CACHE_MAX_BYTES / 2 || self.recent.back().is_some_and(|e| e.key == key) {
             return;
         }
         if let Some(pos) = self.recent.iter().position(|e| e.key == key) {
-            if let Some(entry) = self.recent.remove(pos) {
-                self.recent.push_back(entry);
-            }
-        } else {
-            self.recent.push_back(CachedHostImport {
-                key,
-                shared: Arc::clone(shared),
-            });
-            self.recent_bytes = self.recent_bytes.saturating_add(key.len);
+            let entry = self.recent.remove(pos).unwrap();
+            self.recent.push_back(entry);
+            return;
         }
-        self.sweep();
+        self.recent.push_back(CachedHostImport {
+            key,
+            shared: Arc::clone(shared),
+        });
+        self.recent_bytes += key.len;
+        while self.recent.len() > HOST_CACHE_MAX_ENTRIES || self.recent_bytes > HOST_CACHE_MAX_BYTES
+        {
+            let old = self.recent.pop_front().unwrap();
+            self.recent_bytes -= old.key.len;
+            if Arc::strong_count(&old.shared) == 1 {
+                self.live.remove(&old.key);
+            }
+        }
+    }
+
+    fn lookup(&mut self, key: HostImportKey) -> Option<Arc<T>> {
+        let shared = self.live.get(&key)?.upgrade()?;
+        self.touch_recent(key, &shared);
+        Some(shared)
+    }
+
+    // Allocation runs without the mutex. A competing import of this exact
+    // mapping wins, and idle owners may have changed in the meantime.
+    // A late allocator cannot tell which mapping of a reused ID is newer.
+    // Only the next lookup is allowed to prune conflicting mappings.
+    fn publish(
+        &mut self,
+        key: HostImportKey,
+        shared: &Arc<T>,
+        sole_owner: impl Fn(&T) -> bool,
+    ) -> Arc<T> {
+        let winner = self
+            .live
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                self.live.insert(key, Arc::downgrade(shared));
+                Arc::clone(shared)
+            });
+        if key.len <= HOST_CACHE_MAX_BYTES / 2 {
+            self.prune(None, sole_owner);
+            self.touch_recent(key, &winner);
+        }
+        winner
     }
 }
 
@@ -1269,16 +1285,11 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
         };
         let (cached, retry) = if surface_id != 0 {
             let mut cache = device.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.evict_surface_mismatch(key);
-            cache.sweep();
+            cache.prune(Some(key), SharedHostImport::is_sole_owner);
             let retry = x420.is_some()
                 && !device.device.has_unified_memory()
                 && cache.prepare_x420(key, guard.ctx);
-            let hit = cache.live.get(&key).and_then(Weak::upgrade);
-            if let Some(ref shared) = hit {
-                cache.touch_recent(key, shared);
-            }
-            (hit, retry)
+            (cache.lookup(key), retry)
         } else {
             (None, false)
         };
@@ -1373,18 +1384,7 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
             });
             if surface_id != 0 {
                 let mut cache = device.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                // Another queue may have imported this surface while we were
-                // outside the lock. Keep one authoritative device copy.
-                let winner = cache
-                    .live
-                    .get(&key)
-                    .and_then(Weak::upgrade)
-                    .unwrap_or_else(|| {
-                        cache.live.insert(key, Arc::downgrade(&shared));
-                        Arc::clone(&shared)
-                    });
-                cache.touch_recent(key, &winner);
-                winner
+                cache.publish(key, &shared, SharedHostImport::is_sole_owner)
             } else {
                 shared
             }
@@ -1719,6 +1719,132 @@ pub unsafe extern "C" fn rn_m2v_use_heap(
 mod cache_tests {
     use super::*;
     use surfaces::MirrorFailure::{Budget, Unavailable};
+
+    fn key(id: u32, mib: u64) -> HostImportKey {
+        HostImportKey {
+            surface_id: id,
+            ptr: id as usize * 4096,
+            len: mib << 20,
+        }
+    }
+
+    fn check_lru(cache: &HostImportCache<bool>, expected: &[u32]) {
+        assert_eq!(
+            cache
+                .recent
+                .iter()
+                .map(|e| e.key.surface_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            cache.recent_bytes,
+            cache.recent.iter().map(|e| e.key.len).sum::<u64>()
+        );
+        for e in &cache.recent {
+            assert!(Arc::ptr_eq(
+                &e.shared,
+                &cache.live[&e.key].upgrade().unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn remap_removes_only_the_replaced_mapping_and_keeps_bindings_alive() {
+        let original = key(1, 4);
+        for remapped in [
+            HostImportKey {
+                ptr: 16384,
+                ..original
+            },
+            HostImportKey {
+                len: 8 << 20,
+                ..original
+            },
+        ] {
+            let mut cache = HostImportCache::default();
+            let held = cache.publish(original, &Arc::new(false), |v| *v);
+            cache.publish(key(2, 1), &Arc::new(false), |v| *v);
+            cache.prune(Some(remapped), |v| *v);
+            assert!(cache.lookup(original).is_none());
+            assert!(cache.lookup(remapped).is_none());
+            assert_eq!(Arc::strong_count(&held), 1);
+            let next = cache.publish(remapped, &Arc::new(false), |v| *v);
+            assert!(!Arc::ptr_eq(&held, &next));
+            check_lru(&cache, &[2, 1]);
+        }
+    }
+
+    #[test]
+    fn racing_publish_reuses_the_exact_winner_and_checks_idle_owners_once() {
+        let mut cache = HostImportCache::default();
+        let k = key(1, 1);
+        let winner = cache.publish(k, &Arc::new(true), |v| *v);
+        let loser = Arc::new(false);
+        let race = cache.publish(k, &loser, |_| panic!("wrapper still alive"));
+        assert!(Arc::ptr_eq(&race, &winner));
+        assert_eq!(Arc::strong_count(&loser), 1);
+        cache.publish(key(2, 1), &Arc::new(false), |v| *v);
+        drop((race, winner));
+        let calls = std::cell::Cell::new(0);
+        cache.prune(Some(key(2, 1)), |v| {
+            calls.set(calls.get() + 1);
+            *v
+        });
+        assert!(cache.lookup(k).is_none());
+        assert!(cache.lookup(key(2, 1)).is_some());
+        assert_eq!(calls.get(), 2);
+        check_lru(&cache, &[2]);
+    }
+
+    #[test]
+    fn late_publish_with_reused_id_cannot_displace_a_newer_live_mapping() {
+        let mut cache = HostImportCache::default();
+        let old = key(7, 2);
+        let new = HostImportKey { ptr: 8192, ..old };
+        for k in [old, new] {
+            cache.prune(Some(k), |v: &bool| *v);
+            assert!(cache.lookup(k).is_none());
+        }
+        let newer = cache.publish(new, &Arc::new(false), |v| *v);
+        let late = cache.publish(old, &Arc::new(false), |v| *v);
+        assert!(!Arc::ptr_eq(&late, &newer));
+        check_lru(&cache, &[7, 7]);
+        cache.prune(Some(new), |v| *v);
+        assert!(Arc::ptr_eq(&newer, &cache.lookup(new).unwrap()));
+        assert!(cache.lookup(old).is_none());
+        assert_eq!(Arc::strong_count(&late), 1);
+        check_lru(&cache, &[7]);
+    }
+
+    #[test]
+    fn lru_preserves_live_weak_entries_and_limits_only_cached_retains() {
+        let mut cache = HostImportCache::default();
+        let old = cache.publish(key(1, 64), &Arc::new(false), |v| *v);
+        cache.publish(key(2, 32), &Arc::new(false), |v| *v);
+        cache.publish(key(3, 32), &Arc::new(false), |v| *v);
+        for _ in 0..2 {
+            cache.lookup(key(2, 32)).unwrap();
+        }
+        check_lru(&cache, &[1, 3, 2]);
+        cache.publish(key(4, 64), &Arc::new(false), |v| *v);
+        check_lru(&cache, &[3, 2, 4]);
+        assert!(Arc::ptr_eq(&old, &cache.lookup(key(1, 64)).unwrap()));
+        assert!(cache.lookup(key(3, 32)).is_none());
+        check_lru(&cache, &[4, 1]);
+        let large = cache.publish(key(5, 65), &Arc::new(false), |v| *v);
+        assert!(Arc::ptr_eq(&large, &cache.lookup(key(5, 65)).unwrap()));
+        check_lru(&cache, &[4, 1]);
+        drop(large);
+        cache.prune(Some(key(1, 64)), |v| *v);
+        assert!(!cache.live.contains_key(&key(5, 65)));
+        for id in 6..=40 {
+            cache.publish(key(id, 1), &Arc::new(false), |v| *v);
+        }
+        check_lru(&cache, &(9..=40).collect::<Vec<_>>());
+        assert!(cache.live.contains_key(&key(1, 64)));
+        assert!(!cache.live.contains_key(&key(8, 1)));
+    }
 
     #[test]
     fn x420_reclamation_is_all_or_nothing_for_misses_and_cached_fallbacks() {

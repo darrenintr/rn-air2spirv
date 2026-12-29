@@ -1080,11 +1080,13 @@ pub unsafe extern "C" fn rn_m2v_render_begin_samples(
                 if color_count == 1 && idx == 0 && depth.is_null() && stencil.is_null()
                     && item.level == 0 && item.slice == 0 && item.depth_plane == 0
                     && item.resolve_texture.is_null() && count == 0 && pass.render_target_array_length <= 1
-                    && ((pass.render_target_width == 0 && pass.render_target_height == 0)
-                        || tex.shared_host.as_ref().and_then(|s| s.layout(tex)).is_some_and(
-                            |(w, h, _)| pass.render_target_width == w && pass.render_target_height == h,
-                        )) {
-                    commands.surfaces.attachment(tex, item.load_action, item.store_action);
+                {
+                    commands.surfaces.attachment_sized(
+                        tex,
+                        item.load_action,
+                        item.store_action,
+                        (pass.render_target_width, pass.render_target_height),
+                    );
                 } else {
                     commands.surfaces.record(tex,true);
                 }
@@ -1282,6 +1284,55 @@ pub unsafe extern "C" fn rn_m2v_render_set_stencil_reference(
     0
 }
 
+// Keep the ABI's existing bound. The encoder validates its own lower limit.
+const MAX_RENDER_ROWS: usize = 32;
+
+// For a valid count the caller supplies count * N aligned, contiguous
+// elements that remain readable and unmodified for 'a.
+// Only the scalar arrays have the wire layout, not the runtime structs.
+unsafe fn render_rows<'a, T, const N: usize>(data: *const T, count: u32) -> Option<&'a [[T; N]]> {
+    if data.is_null() || count == 0 || count as usize > MAX_RENDER_ROWS {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(data.cast(), count as usize) })
+}
+
+fn with_render_rows<T: Default + Copy, const N: usize, S: Copy, R>(
+    rows: &[[T; N]],
+    decode: impl Fn([T; N]) -> S,
+    submit: impl FnOnce(&[S]) -> R,
+) -> R {
+    if let [row] = rows {
+        return submit(&[decode(*row)]);
+    }
+    let mut states = [decode([T::default(); N]); MAX_RENDER_ROWS];
+    let states = &mut states[..rows.len()];
+    for (state, row) in states.iter_mut().zip(rows) {
+        *state = decode(*row);
+    }
+    submit(states)
+}
+
+fn viewport([origin_x, origin_y, width, height, znear, zfar]: [f64; 6]) -> Viewport {
+    Viewport {
+        origin_x,
+        origin_y,
+        width,
+        height,
+        znear,
+        zfar,
+    }
+}
+
+fn scissor_rect([x, y, width, height]: [u64; 4]) -> ScissorRect {
+    ScissorRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_render_set_viewports(
     commands: *mut CommandHandle,
@@ -1293,22 +1344,10 @@ pub unsafe extern "C" fn rn_m2v_render_set_viewports(
     let Some(enc) = commands.as_mut().and_then(|c| c.render.as_mut()) else {
         return fail(err, errlen, "no render encoder");
     };
-    if count == 0 || viewports.is_null() || count > 32 {
+    let Some(rows) = (unsafe { render_rows(viewports, count) }) else {
         return fail(err, errlen, "invalid viewports");
-    }
-    let raw = unsafe { std::slice::from_raw_parts(viewports, (count as usize) * 6) };
-    let list: Vec<Viewport> = raw
-        .chunks_exact(6)
-        .map(|v| Viewport {
-            origin_x: v[0],
-            origin_y: v[1],
-            width: v[2],
-            height: v[3],
-            znear: v[4],
-            zfar: v[5],
-        })
-        .collect();
-    match enc.set_viewports(&list) {
+    };
+    match with_render_rows(rows, viewport, |list| enc.set_viewports(list)) {
         Ok(()) => 0,
         Err(e) => fail(err, errlen, format!("viewports: {e}")),
     }
@@ -1331,23 +1370,13 @@ pub unsafe extern "C" fn rn_m2v_render_set_scissor_rects(
     if count != 1 || rects.is_null() {
         cmd.surfaces.reject();
     }
-    if count == 0 || rects.is_null() || count > 32 {
+    let Some(rows) = (unsafe { render_rows(rects, count) }) else {
         return fail(err, errlen, "invalid scissor rects");
-    }
-    let raw = unsafe { std::slice::from_raw_parts(rects, (count as usize) * 4) };
-    let list: Vec<ScissorRect> = raw
-        .chunks_exact(4)
-        .map(|r| ScissorRect {
-            x: r[0],
-            y: r[1],
-            width: r[2],
-            height: r[3],
-        })
-        .collect();
-    match enc.set_scissor_rects(&list) {
+    };
+    match with_render_rows(rows, scissor_rect, |list| enc.set_scissor_rects(list)) {
         Ok(()) => {
-            if count == 1 {
-                cmd.surfaces.scissor(raw[0], raw[1], raw[2], raw[3]);
+            if let &[[x, y, width, height]] = rows {
+                cmd.surfaces.scissor(x, y, width, height);
             }
             0
         }
@@ -2216,4 +2245,125 @@ pub unsafe extern "C" fn rn_m2v_render_set_line_width(
     };
     encoder.set_line_width(width);
     0
+}
+
+#[cfg(test)]
+mod render_array_tests {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // Previous ABI conversions, also used as the timing baseline.
+    fn viewports(raw: &[f64]) -> Vec<Viewport> {
+        raw.chunks_exact(6)
+            .map(|v| Viewport {
+                origin_x: v[0],
+                origin_y: v[1],
+                width: v[2],
+                height: v[3],
+                znear: v[4],
+                zfar: v[5],
+            })
+            .collect()
+    }
+
+    fn scissors(raw: &[u64]) -> Vec<ScissorRect> {
+        raw.chunks_exact(4)
+            .map(|r| ScissorRect {
+                x: r[0],
+                y: r[1],
+                width: r[2],
+                height: r[3],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_array_bounds_and_bits() {
+        let views: [f64; 32 * 6] = std::array::from_fn(|i| match i % 7 {
+            0 => -0.0,
+            1 => f64::NEG_INFINITY,
+            2 => f64::from_bits(0x7ff8_0000_0000_0042),
+            3 => f64::INFINITY,
+            4 => -2.5,
+            _ => i as f64,
+        });
+        let rects: [u64; 32 * 4] = std::array::from_fn(|i| (i as u64).wrapping_sub(3));
+        let bits = |v: &Viewport| {
+            [v.origin_x, v.origin_y, v.width, v.height, v.znear, v.zfar].map(f64::to_bits)
+        };
+        for count in 0..=33 {
+            let views = unsafe { render_rows::<_, 6>(views.as_ptr(), count) };
+            let rects = unsafe { render_rows::<_, 4>(rects.as_ptr(), count) };
+            if !(1..=32).contains(&count) {
+                assert!(views.is_none() && rects.is_none());
+                continue;
+            }
+            let views = views.unwrap();
+            let rects = rects.unwrap();
+            let expected = viewports(views.as_flattened());
+            let result = with_render_rows(views, viewport, |list| {
+                assert_eq!(list.len(), count as usize);
+                assert!(list.iter().map(bits).eq(expected.iter().map(bits)));
+                Err::<(), _>("encoder failure")
+            });
+            assert_eq!(result, Err("encoder failure"));
+            with_render_rows(rects, scissor_rect, |list| {
+                assert_eq!(list.len(), count as usize);
+                assert_eq!(list, scissors(rects.as_flattened()));
+            });
+        }
+        assert!(unsafe { render_rows::<f64, 6>(std::ptr::null(), 1) }.is_none());
+        assert!(unsafe { render_rows::<u64, 4>(std::ptr::null(), 1) }.is_none());
+        assert!(unsafe { render_rows::<u64, 4>(rects.as_ptr(), u32::MAX) }.is_none());
+    }
+
+    #[test]
+    #[ignore = "release CPU timing of ABI conversion only"]
+    fn bench_render_state_arrays() {
+        fn measure(mut run: impl FnMut()) -> f64 {
+            const REPS: usize = 50_000;
+            let start = Instant::now();
+            for _ in 0..REPS {
+                run();
+            }
+            start.elapsed().as_nanos() as f64 / REPS as f64
+        }
+        fn compare<T: Copy + Default, const N: usize, S: Copy>(
+            name: &str,
+            raw: &[T],
+            collect: impl Fn(&[T]) -> Vec<S>,
+            decode: impl Fn([T; N]) -> S,
+        ) {
+            for count in [1, 2, 4, 8, 16, 32] {
+                let raw = &raw[..count * N];
+                let mut samples = [[0.0; 9]; 2];
+                for i in 0..9 {
+                    for side in [i % 2, 1 - i % 2] {
+                        samples[side][i] = if side == 0 {
+                            measure(|| {
+                                black_box(collect(black_box(raw)).as_slice());
+                            })
+                        } else {
+                            measure(|| {
+                                let rows = unsafe {
+                                    render_rows(black_box(raw.as_ptr()), black_box(count as u32))
+                                };
+                                with_render_rows(rows.unwrap(), &decode, |list| {
+                                    black_box(list);
+                                });
+                            })
+                        };
+                    }
+                }
+                let [old, new] = samples.map(|mut times| {
+                    times.sort_by(f64::total_cmp);
+                    times[4]
+                });
+                eprintln!("{name} count={count} vec={old:.2} stack={new:.2} ns/call (median of 9)");
+            }
+        }
+        compare("viewports", &[1.25; 32 * 6], viewports, viewport);
+        compare("scissors", &[128; 32 * 4], scissors, scissor_rect);
+    }
 }

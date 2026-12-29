@@ -19,6 +19,7 @@ pub(super) struct SurfacesUsed {
     pub chained: u64,
     pub x420_reused: u64,
     pub x420_refreshed: u64,
+    pub patch_misses: [u32; 8],
 }
 
 #[derive(Default)]
@@ -85,7 +86,12 @@ pub(super) struct Pacing {
 }
 
 impl Pacing {
-    fn note(&mut self, now: u64, snapshot: impl FnOnce() -> Totals) -> Option<String> {
+    fn note(
+        &mut self,
+        now: u64,
+        capacity: usize,
+        snapshot: impl FnOnce() -> Totals,
+    ) -> Option<String> {
         self.commands += 1;
         if self.started == 0 {
             self.started = now;
@@ -101,7 +107,7 @@ impl Pacing {
         let mean = |a: u64, b: u64| a.saturating_sub(b) / timed.max(1) / 1000;
         let rate = |bytes: u64| (bytes as f64 / (1024.0 * 1024.0 * seconds)).round() as u64;
         let s = &self.surfaces;
-        let msg = format!(
+        let mut msg = format!(
             concat!(
                 "span_ms={} commands={} timed={} mirror_usage_0_1_5_other={}/{}/{}/{} ",
                 "mirrors={} seed0={} MiBps managed_in={} sync_requested={} read_only_saved={} ",
@@ -146,6 +152,17 @@ impl Pacing {
             s.patches, s.patch_bytes, s.local, s.chained, s.x420_reused, s.x420_refreshed,
             s.sparse_outputs, s.sparse_saved,
         );
+        // Same order as surfaces::PatchMiss. Keep the original summary
+        // intact, including its terminating NUL, for smaller caller buffers.
+        if s.patch_misses != [0; 8] {
+            let [root, complex, pending, clear, alias, seed, bounds, area] = s.patch_misses;
+            let extra = format!(
+                " patch_miss_root_complex_pending_clear_alias_seed_bounds_area={root}/{complex}/{pending}/{clear}/{alias}/{seed}/{bounds}/{area}"
+            );
+            if msg.len() + extra.len() < capacity {
+                msg.push_str(&extra);
+            }
+        }
         *self = Self {
             started: now,
             previous: current,
@@ -173,7 +190,9 @@ pub unsafe extern "C" fn rn_m2v_command_surface_usage(
     let (Some(c), Some(out)) = (command.as_ref(), out.as_mut()) else {
         return 1;
     };
-    if c.commands.status() != CommandBufferStatus::Completed || !c.surfaces.succeeded() {
+    if c.commands.status() != CommandBufferStatus::Completed
+        || !c.surfaces.succeeded_after_completed()
+    {
         return 1;
     }
     let mut s = SurfacesUsed::default();
@@ -206,7 +225,7 @@ pub unsafe extern "C" fn rn_m2v_command_desktop_stats(
         return 0;
     };
     c.surfaces.count(&mut pacing.surfaces);
-    let Some(msg) = pacing.note(metal2vulkan_runtime::host_time(), || {
+    let Some(msg) = pacing.note(metal2vulkan_runtime::host_time(), len, || {
         Totals::read(&d.device)
     }) else {
         return 0;
@@ -220,10 +239,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn patch_misses_reset_and_are_never_partially_appended() {
+        let report = |capacity| {
+            let mut p = Pacing::default();
+            assert!(p.note(1, capacity, || panic!()).is_none());
+            p.surfaces.patch_misses = [1, 2, 3, 4, 5, 6, 7, u32::MAX];
+            let first = p.note(INTERVAL_NS + 1, capacity, Totals::default).unwrap();
+            let second = p
+                .note(2 * INTERVAL_NS + 1, capacity, Totals::default)
+                .unwrap();
+            assert!(!second.contains("patch_miss"));
+            first
+        };
+        let full = report(768);
+        let (initial, suffix) = full.split_once(" patch_miss_").unwrap();
+        assert_eq!(
+            suffix,
+            "root_complex_pending_clear_alias_seed_bounds_area=1/2/3/4/5/6/7/4294967295"
+        );
+        assert!(full.len() < 768);
+        assert_eq!(report(full.len()), initial);
+        assert_eq!(report(full.len() + 1), full);
+    }
+
+    #[test]
     fn reporting_is_rate_limited_and_uses_interval_deltas() {
         let mut p = Pacing::default();
-        assert!(p.note(1, || panic!()).is_none());
-        assert!(p.note(INTERVAL_NS, || panic!()).is_none());
+        assert!(p.note(1, 512, || panic!()).is_none());
+        assert!(p.note(INTERVAL_NS, 512, || panic!()).is_none());
         p.surfaces.zero_seed = 9;
         p.surfaces.x420_reused = 81;
         p.surfaces.x420_refreshed = 2;
@@ -232,7 +275,7 @@ mod tests {
         p.surfaces.sparse_outputs = 1;
         p.surfaces.sparse_saved = 8294400 - 845824;
         let first = p
-            .note(INTERVAL_NS + 1, || Totals {
+            .note(INTERVAL_NS + 1, 512, || Totals {
                 timed: 2,
                 upload: 12 << 20,
                 limit_misses: 7,
@@ -250,7 +293,7 @@ mod tests {
         assert!(first.contains("x420_reuse_refresh=81/2"));
         assert!(first.contains("mirror_MiB_now_peak=439/510 budget_misses=7"));
         let second = p
-            .note(2 * INTERVAL_NS + 1, || Totals {
+            .note(2 * INTERVAL_NS + 1, 512, || Totals {
                 timed: 3,
                 upload: 36 << 20,
                 limit_misses: 9,

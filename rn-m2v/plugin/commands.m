@@ -152,12 +152,15 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 
 @implementation RedNaviM2VQueue {
     NSMutableSet<RNM2VResidencySet *> *_residency;
+    NSArray<RNM2VResidencySet *> *_residencySnapshot;
+    atomic_bool _hasResidency;
     RNM2VCallbacks *_fallback;
     RNM2VCallbacks *_lane;
     uint64_t _traceID;
 }
 - (instancetype)init {
     if ((self = [super init])) {
+        atomic_init(&_hasResidency, false);
         _order = [RNM2VOrder new];
         _fallback = [[RNM2VCallbacks alloc] initWithTarget:nil];
         _lane = _fallback;
@@ -206,16 +209,32 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     @synchronized(self) {
         if (!_residency) _residency=[NSMutableSet set];
         [_residency addObject:(RNM2VResidencySet *)set];
+        _residencySnapshot = nil;
+        atomic_store_explicit(&_hasResidency, true, memory_order_release);
     }
 }
 - (void)addResidencySets:(const id<MTLResidencySet> [])sets count:(NSUInteger)n {
     for (NSUInteger i=0;i<n;i++) [self addResidencySet:sets[i]];
 }
-- (void)removeResidencySet:(id<MTLResidencySet>)set { @synchronized(self) { [_residency removeObject:(id)set]; } }
+- (void)removeResidencySet:(id<MTLResidencySet>)set {
+    @synchronized(self) {
+        [_residency removeObject:(id)set];
+        _residencySnapshot = nil;
+        atomic_store_explicit(&_hasResidency, _residency.count != 0, memory_order_release);
+    }
+}
 - (void)removeResidencySets:(const id<MTLResidencySet> [])sets count:(NSUInteger)n {
     for (NSUInteger i=0;i<n;i++) [self removeResidencySet:sets[i]];
 }
-- (NSArray *)rnSets { @synchronized(self) { return _residency.allObjects; } }
+// Only queue membership is cached. The allocations in each set may be
+// recommitted between encoders and are read afresh by rnDeclareSet:.
+- (NSArray *)rnSets {
+    if (!atomic_load_explicit(&_hasResidency, memory_order_acquire)) return nil;
+    @synchronized(self) {
+        if (!_residencySnapshot) _residencySnapshot = _residency.allObjects;
+        return _residencySnapshot;
+    }
+}
 - (void)dealloc { if (_handle) rn_m2v_queue_release(_handle); }
 - (id)commandBuffer {
     rn_m2v_command *cmd = NULL;
@@ -237,6 +256,19 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 @property (atomic, strong, readwrite) NSError *error;
 @end
 
+// Most buffers register at most one handler of each kind. Copy a stack
+// block immediately, and allocate the overflow array only for a second one.
+static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
+                            NSMutableArray<MTLCommandBufferHandler> *__strong *rest,
+                            MTLCommandBufferHandler handler) {
+    if (!*first) {
+        *first = [handler copy];
+        return;
+    }
+    if (!*rest) *rest = [NSMutableArray new];
+    [*rest addObject:[handler copy]];
+}
+
 @implementation RedNaviM2VCommandBuffer {
     // Monotonic. Avoid locking and retaining the atomic NSError on every
     // draw/bind. Commit and the first error both close this gate.
@@ -251,6 +283,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 #endif
     RNM2VTicket *_ticket;
     RNM2VCallbacks *_callbacks;
+    MTLCommandBufferHandler _firstScheduled, _firstCompleted;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers, *_completedHandlers;
     NSMutableDictionary *_userDictionary;
     NSMutableSet *_held;
@@ -258,7 +291,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     __weak RNM2VEncoder *_current;
     dispatch_group_t _scheduled, _published, _completed;
     MTLCommandBufferStatus _state;
-    BOOL _retired, _waitsForEvent, _hostHandoff;
+    BOOL _scheduleClosed, _retired, _waitsForEvent, _hostHandoff;
     BOOL _localHandoff, _hasEvent, _encodedPass;
     RedNaviM2VTexture *_localOutput;
     uint64_t _traceID;
@@ -267,8 +300,6 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     if ((self = [super init])) {
         atomic_init(&_encodingClosed, false);
         _frame = [RNM2VFrame new];
-        _scheduledHandlers = [NSMutableArray new];
-        _completedHandlers = [NSMutableArray new];
         _scheduled = dispatch_group_create();
         _published = dispatch_group_create();
         _completed = dispatch_group_create();
@@ -730,14 +761,17 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 - (void)addScheduledHandler:(MTLCommandBufferHandler)handler {
     if (!handler) return;
     @synchronized (self) {
-        if (_scheduledHandlers) [_scheduledHandlers addObject:[handler copy]];
+        if (!_scheduleClosed) rnAppendHandler(&_firstScheduled, &_scheduledHandlers, handler);
         else if (_state >= MTLCommandBufferStatusScheduled) [_callbacks notify:^{ handler((id)self); }];
     }
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler {
     if (!handler) return;
     @synchronized (self) {
-        if (!_retired) { [_completedHandlers addObject:[handler copy]]; return; }
+        if (!_retired) {
+            rnAppendHandler(&_firstCompleted, &_completedHandlers, handler);
+            return;
+        }
     }
     // Preserve immediate delivery for already-completed buffers on the
     // default lane; an explicit compositor target must still be respected.
@@ -838,6 +872,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 #ifdef RN_M2V_DCN_TARGETS
     if (_displayOutput) { [_displayOutput cancel]; _displayOutput = nil; }
 #endif
+    MTLCommandBufferHandler first;
     NSArray *handlers;
     // Publish coherent pixels before releasing the encoder's potentially
     // large resource set. Destruction can take locks or run user code.
@@ -847,6 +882,8 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
         _retired = YES;
         resources = _held;
         _held = nil;
+        first = _firstCompleted;
+        _firstCompleted = nil;
         handlers = _completedHandlers;
         _completedHandlers = nil;
     }
@@ -856,6 +893,7 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 #endif
     resources = nil;
     [_callbacks notify:^{
+        if (first) first((id)self);
         for (MTLCommandBufferHandler handler in handlers) handler((id)self);
         dispatch_group_leave(self->_completed);
     }];
@@ -875,11 +913,16 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     @synchronized (self) {
         if (scheduled) {
             _state = MTLCommandBufferStatusScheduled;
+            MTLCommandBufferHandler first = _firstScheduled;
             NSArray *handlers = _scheduledHandlers;
-            if (handlers.count) [_callbacks notify:^{
+            if (first) [_callbacks notify:^{
+                first((id)self);
                 for (MTLCommandBufferHandler handler in handlers) handler((id)self);
             }];
         }
+        // Close registration on a failed submit or schedule as well.
+        _scheduleClosed = YES;
+        _firstScheduled = nil;
         _scheduledHandlers = nil;
     }
     dispatch_group_leave(_scheduled);

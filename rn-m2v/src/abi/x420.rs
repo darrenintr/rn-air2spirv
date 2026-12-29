@@ -75,7 +75,7 @@ impl X420Layout {
 impl ImportedPlane {
     pub(super) fn new(start: u64, buffer: Buffer, mirror: Option<surfaces::Mirror>) -> Self {
         Self {
-            root: Mutex::new(None),
+            root: surface_root::RootCache::new(),
             aliased: std::sync::atomic::AtomicBool::new(false),
             start,
             buffer,

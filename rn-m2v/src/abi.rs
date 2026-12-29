@@ -47,7 +47,7 @@ pub(crate) struct SharedHostImport {
 }
 
 struct ImportedPlane {
-    root: Mutex<Option<surface_root::Root>>,
+    root: surface_root::RootCache,
     aliased: std::sync::atomic::AtomicBool,
     buffer: Buffer,
     start: u64,
@@ -87,16 +87,25 @@ impl SharedHostImport {
     }
 }
 
-pub(crate) struct CachedHostImport {
+pub(crate) struct CachedHostImport<T> {
     pub(crate) key: HostImportKey,
-    pub(crate) shared: Arc<SharedHostImport>,
+    pub(crate) shared: Arc<T>,
 }
 
-#[derive(Default)]
-pub(crate) struct HostImportCache {
-    pub(crate) live: HashMap<HostImportKey, Weak<SharedHostImport>>,
-    pub(crate) recent: VecDeque<CachedHostImport>,
+pub(crate) struct HostImportCache<T = SharedHostImport> {
+    pub(crate) live: HashMap<HostImportKey, Weak<T>>,
+    pub(crate) recent: VecDeque<CachedHostImport<T>>,
     pub(crate) recent_bytes: u64,
+}
+
+impl<T> Default for HostImportCache<T> {
+    fn default() -> Self {
+        Self {
+            live: HashMap::new(),
+            recent: VecDeque::new(),
+            recent_bytes: 0,
+        }
+    }
 }
 
 // Drop host_cache before device and _instance so cached buffers/blocks and

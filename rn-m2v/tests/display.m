@@ -59,6 +59,35 @@ static TestCommand *command(RedNaviM2VQueue *queue) {
     return cb;
 }
 
+static void handlerRegistrationTest(void) {
+    RedNaviM2VQueue *queue = [RedNaviM2VQueue new];
+    for (int fail = 0; fail <= 3; ++fail) {
+        TestCommand *cmd = command(queue);
+        cmd.failAt = fail;
+        id<MTLCommandBuffer> cb = (id)cmd;
+        __block unsigned scheduled = 0, completed = 0;
+        const BOOL shouldSchedule = fail == 0 || fail == 3;
+        for (unsigned i = 0; i < 4; ++i) {
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+                CHECK(shouldSchedule && scheduled++ == i && !completed);
+            }];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+                CHECK(scheduled == (shouldSchedule ? 4 : 0) && completed++ == i);
+            }];
+        }
+        [cmd commitAndWaitUntilCompleted];
+        CHECK(completed == 4);
+        [cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+            CHECK(shouldSchedule && scheduled++ == 4);
+        }];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { CHECK(completed++ == 4); }];
+        // Drain the same serial lane, including a permitted late scheduled
+        // notification. Failed scheduling must never reopen registration.
+        [command(queue) commitAndWaitUntilCompleted];
+        CHECK(completed == 5 && scheduled == (shouldSchedule ? 5 : 0));
+    }
+}
+
 static void compositorQueueTest(void) {
     static char key;
     static int first, second;
@@ -255,6 +284,7 @@ int main(void) {
     @autoreleasepool {
         alarm(12);
         samplePositionsTest();
+        handlerRegistrationTest();
         compositorQueueTest();
         drawablePresentationsTest();
         surfaceWritesTest();

@@ -40,8 +40,18 @@ impl LibraryHandle {
         // candidate must match the full name, so a concurrent replacement
         // or stale cursor can only cost a cache miss.
         let cache = &self.functions;
-        let next = cache.next.load(Relaxed) as usize;
-        for back in 1..=RECENT_FUNCTIONS {
+        let cursor = cache.next.load(Relaxed);
+        let next = cursor as usize % RECENT_FUNCTIONS;
+        // For streams of distinct names, check only the last vertex/fragment
+        // pair after a full pass. Probe the whole ring again each wrap, and
+        // resume full searches as soon as a name is reused.
+        let wrapped = cursor as usize >= RECENT_FUNCTIONS;
+        let depth = if wrapped && next != 0 {
+            2
+        } else {
+            RECENT_FUNCTIONS
+        };
+        for back in 1..=depth {
             let at = (next + RECENT_FUNCTIONS - back) % RECENT_FUNCTIONS;
             let i = cache.slots[at].load(Relaxed);
             if i == u32::MAX {
@@ -53,6 +63,9 @@ impl LibraryHandle {
                 .nth(i as usize)
                 .is_some_and(|f| f.name == name)
             {
+                if wrapped {
+                    cache.next.store(next as u32, Relaxed);
+                }
                 return self.library.function_at(i);
             }
         }
@@ -60,9 +73,7 @@ impl LibraryHandle {
         // entry by enumeration, and leave misses and errors uncached.
         let f = self.library.function(name)?;
         cache.slots[next].store(f.index(), Relaxed);
-        cache
-            .next
-            .store(((next + 1) % RECENT_FUNCTIONS) as u32, Relaxed);
+        cache.next.store(cursor.wrapping_add(1), Relaxed);
         Ok(f)
     }
 }
@@ -869,6 +880,24 @@ mod tests {
     }
 
     #[test]
+    fn function_lookup_recovers_after_streaming_and_cursor_wrap() {
+        let h = LibraryHandle::new(library(64, false));
+        for i in 0..33 {
+            assert_eq!(h.function(&entry(i)).unwrap().index(), i);
+        }
+        assert_eq!(h.functions.next.load(Relaxed), 33);
+        for i in [32, 19, 30, 31] {
+            assert_eq!(h.function(&entry(i)).unwrap().index(), i);
+        }
+        // A hit in the recent pair restored full searches, including #19.
+        assert_eq!(h.functions.next.load(Relaxed), 1);
+        h.functions.next.store(u32::MAX, Relaxed);
+        assert_eq!(h.function(&entry(63)).unwrap().index(), 63);
+        assert_eq!(h.functions.next.load(Relaxed), 0);
+        assert_eq!(h.function(&entry(63)).unwrap().index(), 63);
+    }
+
+    #[test]
     #[ignore = "CPU microbenchmark, run in release mode with --ignored --nocapture"]
     fn bench_library_functions() {
         use std::{hint::black_box, time::Instant};
@@ -884,6 +913,7 @@ mod tests {
                 (256, 1),
                 (256, 2),
                 (256, 16),
+                (256, 32),
                 (256, 256),
             ] {
                 if distinct > names.len() {

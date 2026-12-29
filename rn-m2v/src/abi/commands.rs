@@ -136,7 +136,7 @@ pub unsafe extern "C" fn rn_m2v_command_wait(
         return fail(err, errlen, format!("wait: {e}"));
     }
     match commands.commands.status() {
-        CommandBufferStatus::Completed if commands.surfaces.succeeded() => 0,
+        CommandBufferStatus::Completed if commands.surfaces.succeeded_after_completed() => 0,
         CommandBufferStatus::Completed => {
             commands.surfaces.invalidate();
             fail(err, errlen, "IOSurface predecessor failed")

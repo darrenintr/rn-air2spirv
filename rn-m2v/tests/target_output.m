@@ -171,6 +171,42 @@ static TestCommand *standard(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *pa
     return cb;
 }
 
+@interface TrackingSet : RNM2VResidencySet
+@property(nonatomic) NSUInteger declarations;
+@end
+@implementation TrackingSet
+- (NSArray *)rnCommitted {
+    ++_declarations;
+    return [super rnCommitted];
+}
+@end
+
+// Queue membership can change between encoders on the same command. Even
+// when membership is unchanged, every encoder needs each set's latest commit.
+static void checkResidency(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *pass) {
+    TrackingSet *a = [TrackingSet new], *b = [TrackingSet new];
+    a.device = b.device = queue.device;
+    id<MTLCommandQueue> q = (id)queue;
+    TestCommand *cmd = [TestCommand new];
+    cmd.queue = queue;
+    for (unsigned i = 0; i < 7; ++i) {
+        switch (i) {
+        case 1: [q addResidencySet:a]; [q addResidencySet:a]; break;
+        case 2: [a commit]; break;
+        case 3: [q addResidencySet:b]; break;
+        case 4: [q removeResidencySet:a]; break;
+        case 5: [q removeResidencySet:b]; break;
+        case 6: [q addResidencySet:b]; break;
+        }
+        id<MTLRenderCommandEncoder> enc = [(id<MTLCommandBuffer>)cmd renderCommandEncoderWithDescriptor:pass];
+        CHECK(enc && chosen == original);
+        [enc endEncoding];
+    }
+    CHECK(a.declarations == 3 && b.declarations == 3);
+    [q removeResidencySet:b];
+    CHECK(!cmd.error);
+}
+
 // A rejected first clear must never turn into a late snapshot. The same
 // restrictions apply to LOAD even though only the late path can handle it.
 static void checkExclusions(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *base) {
@@ -259,6 +295,11 @@ int main(int argc, char **argv) {
         if (argc == 2 && !strcmp(argv[1], "--bench")) {
             pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
             measurePasses(queue, pass, "no-pool", 16);
+            RNM2VResidencySet *set = [RNM2VResidencySet new];
+            set.device = queue.device;
+            [(id<MTLCommandQueue>)queue addResidencySet:set];
+            measurePasses(queue, pass, "residency", 16);
+            [(id<MTLCommandQueue>)queue removeResidencySet:set];
             RNM2VEnableTargets(queue.device);
             measurePasses(queue, pass, "load", 1);
             measurePasses(queue, pass, "load", 16);
@@ -273,6 +314,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         CHECK(argc == 1);
+        checkResidency(queue, pass);
         RNM2VOutputContract full={YES,YES,YES}, none={NO,NO,NO};
         CHECK([encode(queue,pass,full,NO,NO) commitAndWaitUntilSubmitted]); // ordinary client
         RNM2VEnableTargets(queue.device);

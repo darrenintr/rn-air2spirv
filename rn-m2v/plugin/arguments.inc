@@ -26,38 +26,44 @@ static void rn_invalid(NSString *message) {
 - (void)setArgumentBuffer:(id<MTLBuffer>)buffer startOffset:(NSUInteger)offset arrayElement:(NSUInteger)element {
     _buffer = nil;
     if (!buffer) return;
-    NSUInteger n=self.encodedLength;
-    if (!n || buffer.device != self.device || !buffer.contents || !self.alignment || offset % self.alignment ||
-        offset > buffer.length || element >= (buffer.length-offset)/n) {
+    const NSUInteger n=self.encodedLength, alignment=self.alignment;
+    uint8_t *base=n && buffer.device==_device ? buffer.contents : NULL;
+    const NSUInteger length=base ? buffer.length : 0;
+    if (!base || !alignment || offset % alignment ||
+        offset > length || element >= (length-offset)/n) {
         rn_invalid(@"argument buffer is foreign, unmapped, misaligned or too short"); return;
     }
     NSUInteger start=offset+element*n;
-    if (!rn_host_range_writable((uint8_t *)buffer.contents+start,n)) {
+    if (!rn_host_range_writable(base+start,n)) {
         rn_invalid(@"argument buffer storage is read-only"); return;
     }
     _buffer=buffer; _start=start;
 }
-- (void *)place:(NSUInteger)i kind:(uint32_t)kind {
-    uint64_t off = rn_m2v_layout_offset(_layout,i,kind);
-    if (!_buffer || off==UINT64_MAX || !_buffer.contents) return NULL;
-    return (uint8_t *)_buffer.contents + _start + off;
+- (void *)constantDataAtIndex:(NSUInteger)i {
+    const uint64_t off=rn_m2v_layout_offset(_layout,i,RN_ARG_CONSTANT);
+    uint8_t *base=off==UINT64_MAX ? NULL : _buffer.contents;
+    return base ? base+_start+off : NULL;
 }
-- (void *)constantDataAtIndex:(NSUInteger)i { return [self place:i kind:RN_ARG_CONSTANT]; }
-- (void)put:(uint64_t)value index:(NSUInteger)i kind:(uint32_t)kind {
-    void *dst=[self place:i kind:kind];
-    if (!dst) { rn_invalid(@"invalid argument slot or type"); return; }
-    memcpy(dst,&value,sizeof(value));
+- (void)put:(uint64_t)value index:(NSUInteger)i kind:(uint32_t)kind __attribute__((objc_direct)) {
+    const uint64_t off=rn_m2v_layout_offset(_layout,i,kind);
+    uint8_t *base=off==UINT64_MAX ? NULL : _buffer.contents;
+    if (!base) { rn_invalid(@"invalid argument slot or type"); return; }
+    // A single mapping per write. The managed range is buffer-relative
+    // even if contents changes before the notification.
+    const NSUInteger at=_start+off;
+    memcpy(base+at,&value,sizeof(value));
     if (_buffer.storageMode == MTLStorageModeManaged)
-        [_buffer didModifyRange:NSMakeRange((uint8_t *)dst-(uint8_t *)_buffer.contents,sizeof(value))];
+        [_buffer didModifyRange:NSMakeRange(at,sizeof(value))];
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)i {
     return rn_arguments(_device,rn_m2v_layout_child(_layout,i));
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
-    if (b && (b.device!=self.device || o>b.length || !b.gpuAddress || o>UINT64_MAX-b.gpuAddress)) {
+    const uint64_t address=b && b.device==_device && o<=b.length ? b.gpuAddress : 0;
+    if (b && (!address || o>UINT64_MAX-address)) {
         rn_invalid(@"invalid argument buffer address"); return;
     }
-    [self put:b ? b.gpuAddress+o : 0 index:i kind:RN_ARG_BUFFER];
+    [self put:b ? address+o : 0 index:i kind:RN_ARG_BUFFER];
 }
 - (void)setBuffers:(const id<MTLBuffer> [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
     if (r.length && (!b || !o || r.location>NSUIntegerMax-r.length)) { rn_invalid(@"invalid buffer argument range"); return; }
@@ -70,8 +76,9 @@ static void rn_invalid(NSString *message) {
 }
 #define RN_ARG_ID(S,P,K) \
 - (void)set##S:(id<P>)v atIndex:(NSUInteger)i { \
-    if (v && (v.device!=_device || !v.gpuResourceID._impl)) { rn_invalid(@"invalid argument resource ID");return; } \
-    [self put:v ? v.gpuResourceID._impl : 0 index:i kind:K]; \
+    const uint64_t resource=v && v.device==_device ? v.gpuResourceID._impl : 0; \
+    if (v && !resource) { rn_invalid(@"invalid argument resource ID");return; } \
+    [self put:resource index:i kind:K]; \
 } \
 RN_ARG_ARRAY(S,P)
 RN_ARG_ID(Texture,MTLTexture,RN_ARG_TEXTURE)

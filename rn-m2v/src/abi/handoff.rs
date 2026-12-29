@@ -43,6 +43,19 @@ impl Flight {
         {
             return false;
         }
+        self.check_parents()
+    }
+
+    // The caller has already observed Completed on this command buffer.
+    pub fn succeeded_after_completed(&self) -> bool {
+        !self.failed.load(Ordering::Acquire) && self.check_parents()
+    }
+
+    fn check_parents(&self) -> bool {
+        // A flight with depth one was created with no predecessors.
+        if self.depth == 1 {
+            return !self.failed.load(Ordering::Acquire);
+        }
         let mut parents = self.parents.lock().unwrap_or_else(|e| e.into_inner());
         if !parents.iter().all(|p| p.succeeded()) {
             self.fail();
