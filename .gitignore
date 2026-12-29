@@ -1,2 +1,4 @@
 target/
 **/target/
+# Legacy AIR translator build inputs
+/llvm/

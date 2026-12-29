@@ -1,0 +1,26 @@
+[package]
+name = "rn-air2spirv"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "LGPL-3.0-or-later"
+description = "The C interface of the AIR to SPIR-V translator for the RedNavi Metal plug-in"
+publish = false
+
+[lib]
+name = "rn_air2spirv"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The translator itself: metal2vulkan 0.2.0, dual-licensed GPL-2.0-or-later OR
+# LGPL-3.0-or-later, vendored under m2v/ (see PORTING.md). Its AIR front end parses the
+# bitcode natively in this process; this library drives it and answers in the structures of
+# RedNaviMTL/rn_air.h.
+m2v = { package = "metal2vulkan", path = "m2v/crates/metal2vulkan", features = ["ash"] }
+# The `ash` feature's types (`Entry`, `Instance`) for the live device query in vkdesc.rs, at
+# the version metal2vulkan pins; `loaded` stays off: the ICD is opened with dlopen directly.
+ash = { version = "0.38", default-features = false }
+libc = "0.2"
+# The AIR ABI's own types: the constexpr sampler words decode through its SamplerState.
+m2v_air = { package = "metal2vulkan-air", path = "m2v/crates/metal2vulkan-air" }

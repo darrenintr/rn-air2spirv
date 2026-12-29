@@ -1,0 +1,27 @@
+protocol	selectors	evidence	test	verify	scope
+MTLDevice	newLibraryWithURL:error:	positive-case	tests/library.m	mac-host	QuartzCore, CoreDisplay, optional MPSImage library parsing
+MTLLibrary	newFunctionWithName: newFunctionWithDescriptor:completionHandler:	positive-case	tests/library.m	mac-host	QuartzCore function lookup
+MTLDevice	convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions: convertSparseTileRegions:toPixelRegions:withTileSize:numRegions:	positive-case	tests/device_checks.inc	mac-host	CPU geometry only
+MTLDevice	newArgumentEncoderWithArguments: newResidencySetWithDescriptor:error:	positive-case	tests/advanced.m	mac-host	Host storage and residency snapshot
+MTLArgumentEncoder	setArgumentBuffer:startOffset:arrayElement: constantDataAtIndex: setTextures:withRange: setBuffer:offset:atIndex:	positive-case	tests/advanced.m	mac-host	Host storage
+MTLResidencySet	commit requestResidency endResidency addAllocations:count:	positive-case	tests/advanced.m	mac-host	Snapshot only
+MTLDevice	supportsFamily:	partial	tests/advanced.m	desktop	Chrome GPU helper conditional, Metal 4 refused
+MTLDevice	newTextureWithDescriptor:iosurface:plane: newLibraryWithData:error:	device-case	plugin/ws_compositor.m	offscreen	WindowServer, Core Animation, CoreDisplay
+MTLDevice	newBufferWithLength:options: newCommandQueue newTextureWithDescriptor:	device-case	plugin/test.m	offscreen	Compute and rendering
+MTLDevice	newBufferWithBytesNoCopy:length:options:deallocator:	partial	tests/host.m	offscreen	Aligned import or copy fallback, negative test only
+MTLCommandBuffer	enqueue commit waitUntilCompleted addCompletedHandler: presentDrawable: presentDrawable:atTime: presentDrawable:afterMinimumDuration:	positive-case	tests/display.m	desktop	WindowServer, Core Animation, host fence double
+MTLCommandBuffer	userDictionary globalTraceObjectID	positive-case	tests/host.m	mac-host	MPS integration metadata
+MTLCommandQueue	setCompletionQueue: completionQueue	positive-case	tests/display.m	mac-host	SkyLight callback target
+MTLRenderCommandEncoder	drawPrimitives:vertexStart:vertexCount:	device-case	plugin/test.m	offscreen	Rendering, games
+MTLComputeCommandEncoder	dispatchThreadgroups:threadsPerThreadgroup:	device-case	plugin/test.m	offscreen	Compute, Core Image candidate
+MTLTexture	getBytes:bytesPerRow:fromRegion:mipmapLevel:	device-case	plugin/test.m	offscreen	Color readback
+MTLDevice	newIOCommandQueueWithDescriptor:error: newIOFileHandleWithURL:error: newIOHandleWithURL:error:	positive-case	tests/io_host.m	mac-host	Game assets, local files and MTLIOScratchBufferAllocator loans
+MTLDevice	newIOFileHandleWithURL:compressionMethod:error: newIOHandleWithURL:compressionMethod:error:	refused	tests/device_checks.inc	mac-host	Compressed files
+VideoToolbox	RedNaviVTRegisterDecoders	partial	tests/video_and_metal.m	offscreen	Desktop VCN helper, process admission in tests/video_client.c and tests/video_policy.py
+MTLIOFileHandle	label setLabel:	positive-case	tests/io_host.m	mac-host	Atomic copied labels
+MTLIOCommandQueue	label setLabel: commandBuffer commandBufferWithUnretainedReferences enqueueBarrier	positive-case	tests/io_host.m	mac-host	Weak references and barrier cancellation
+MTLIOCommandBuffer	label setLabel: pushDebugGroup: popDebugGroup loadBytes:size:sourceHandle:sourceHandleOffset:	positive-case	tests/io_host.m	mac-host	File offset, writable VM span and guard bytes
+MTLIOCommandBuffer	enqueue commit waitUntilCompleted tryCancel status error addCompletedHandler: addBarrier	positive-case	tests/io_host.m	mac-host	Completion after retirement, rejection and cancellation
+MTLIOCommandBuffer	loadBuffer:offset:size:sourceHandle:sourceHandleOffset: loadTexture:slice:level:size:sourceBytesPerRow:sourceBytesPerImage:destinationOrigin:sourceHandle:sourceHandleOffset:	positive-case	tests/io_host.m	offscreen	CPU ABI double, real GPU readback pending
+MTLIOCommandBuffer	copyStatusToBuffer:offset:	refused	tests/io_host.m	mac-host	Unsupported commands fail the buffer
+MTLIOCommandBuffer	signalEvent:value: waitForEvent:value:	positive-case	tests/io_host.m	offscreen	Local RNM2VSharedEvent only, wakeup and cancellation in tests/io_queue.c
