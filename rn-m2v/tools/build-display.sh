@@ -59,6 +59,7 @@ cp "$CARGO_TARGET_DIR/release/rn_m2v_floor" "$work/"
 for name in RedNaviM2VDriver RedNaviMTLDriver; do
     opts=()
     abi=()
+    native=()
     runtime="$CARGO_TARGET_DIR/release/librn_m2v.dylib"
     if [[ $name == RedNaviMTLDriver ]]; then opts=(-DRN_M2V_DESKTOP -framework Security); fi
     bundle="$work/$name.bundle"
@@ -73,7 +74,7 @@ import plistlib, sys
 name, dest, revision, video = sys.argv[1:]
 info = plistlib.loads(Path('plugin/Info.plist').read_bytes())
 info.update(CFBundleExecutable=name, CFBundleName=name, CFBundleIdentifier='org.rednavi.'+name,
-            CFBundleVersion='0.0.73', CFBundleShortVersionString='0.0.73',
+            CFBundleVersion='0.0.77', CFBundleShortVersionString='0.0.77',
             RNMetalBackend='rn-m2v', RNMetal2VulkanRevision=revision,
             RNVideoDecoder=bool(video and name=='RedNaviMTLDriver'),
             CFBundleInfoDictionaryVersion='6.0', CFBundleDevelopmentRegion='en')
@@ -109,6 +110,16 @@ PY
         fi
         opts+=(-DRN_M2V_VCN -include "$work/video_profile.h")
         bash "$video_root/tools/rn_build_vt_decoder.sh" "$mac/librn_vcn.dylib"
+        if [[ ${RN_M2V_VT_ENCODERS:-0} == 1 ]]; then
+            native=("$bundle/Contents/Resources/RedNaviVCNEncoder.bundle")
+            bash "$video_root/tools/rn_compile_vt_encoder.sh" "${native[0]}"
+            plutil -insert RNVideoEncoders -bool YES "$bundle/Contents/Info.plist"
+            opts+=(-DRN_M2V_NATIVE_ENCODERS=1)
+        fi
+        if [[ ${RN_M2V_STARDESK:-0} == 1 ]]; then
+            bash "$video_root/tools/rn_build_vt_stream_encoder.sh" "$mac/librn_venc.dylib"
+            plutil -insert RNStarDeskEncoderUID -integer "$(id -u)" "$bundle/Contents/Info.plist"
+        fi
         pre="$video_root/prebuilt/vcn-macos-x86_64"
         cp "$pre"/ffmpeg/lib/{libavcodec.62,libavutil.60}.dylib "$vk/"
         cp "$pre/LGPL-2.1.txt" "$bundle/Contents/Resources/FFmpeg-LGPL-2.1.txt"
@@ -121,7 +132,7 @@ PY
     fi
     otool -L "$mac/$name" | grep -F '@loader_path/librn_m2v.dylib'
     if (( sign )); then
-        parts=("$vk"/*.dylib "$mac"/*.dylib)
+        parts=("$vk"/*.dylib "$mac"/*.dylib ${native[@]+"${native[@]}"})
         for part in "${parts[@]}"; do
             "$rc" sign --timestamp-url none --pem-file "$ca/leaf.key.pem" --pem-file "$ca/leaf.cert.pem" \
                 --pem-file "$ca/intermediate.cert.pem" --pem-file "$ca/root.cert.pem" "$part"

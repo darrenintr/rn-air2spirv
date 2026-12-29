@@ -51,6 +51,25 @@ with TemporaryDirectory() as t:
             pass
         else:
             raise AssertionError('refuse system and other Simulator users')
+    assert 'RN_STARDESK' not in api['header'](Path(t))
+    if os.getuid() >= 501 and os.getuid() == os.geteuid():
+        for name in ('StarDesk', 'StarDeskServer', 'com.stardesk.server'):
+            p.write_text(name + '\n')
+            config = api['header'](Path(t), stardesk_uid=os.getuid())
+            assert next(s for s in config.splitlines() if 'RN_STARDESK_DENY' in s).endswith(', 0ULL }')
+            assert next(s for s in config.splitlines() if 'RN_VIDEO_DENY' in s).endswith(', 1ULL }')
+        on = Path(t)/'rednavi-on'
+        on.write_text('!StarDeskServer\n')
+        config = api['header'](Path(t), stardesk_uid=os.getuid())
+        assert next(s for s in config.splitlines() if 'RN_STARDESK_ON' in s).endswith(', 0ULL }')
+        on.unlink()
+    for uid in (0, os.getuid()+1):
+        try:
+            api['header'](Path(t), stardesk_uid=uid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('refuse system and other StarDesk users')
     link = Path(t)/'rednavi-on'
     link.symlink_to(p)
     try:

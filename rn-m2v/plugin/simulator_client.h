@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
-#include <Security/Security.h>
+#include "signed_client.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -61,16 +61,4 @@ static inline bool rn_sim_discovery_opted_in(const char *path, uid_t owner) {
     return owner >= 501 && !lstat(path, &st) && S_ISREG(st.st_mode) &&
            st.st_uid == owner && (st.st_mode & 07777) == 0600 &&
            st.st_nlink == 1 && st.st_size == 0;
-}
-
-static inline bool rn_sim_signed(CFStringRef spec) {
-    SecRequirementRef requirement = NULL;
-    if (!spec || SecRequirementCreateWithString(spec, kSecCSDefaultFlags, &requirement) != errSecSuccess)
-        return false;
-    SecCodeRef code = NULL;
-    bool ok = SecCodeCopySelf(kSecCSDefaultFlags, &code) == errSecSuccess &&
-              SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess;
-    if (code) CFRelease(code);
-    CFRelease(requirement);
-    return ok;
 }

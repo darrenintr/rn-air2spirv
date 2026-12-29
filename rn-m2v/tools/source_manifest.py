@@ -19,7 +19,7 @@ def snapshot(video_root):
         for name in ("tools/rn_build_vt_decoder.sh", "RedNaviMTL/rn_vt_bridge.m",
                      "RedNaviMTL/rn_video_client.h", "RedNavi/rn_uapi.h",
                      "RedNaviVideo/rn_vt_standalone.h", "RedNaviVideo/rn_vk_video.c",
-                     "RedNaviVideo/rn_vk_video.h", "RedNaviVideo/rn_cv_video.h",
+                     "RedNaviVideo/rn_vk_video.h", "RedNaviVideo/rn_cv_video.h", "RedNaviVideo/rn_cm_video_format.h",
                      "RedNaviVideo/rn_video_layout.h", "RedNaviVideo/rn_video_shared_surface.h",
                      "RedNaviVideo/rn_video_xfer_profile.h", "prebuilt/vcn-macos-x86_64/SHA256SUMS"):
             files["RedNavi/" + name] = Path(video_root) / name
@@ -28,6 +28,23 @@ def snapshot(video_root):
             path = Path(video_root) / name
             if path.is_file():
                 files["RedNavi/" + name] = path
+        streaming = os.getenv("RN_M2V_STARDESK") == "1"
+        native = os.getenv("RN_M2V_VT_ENCODERS") == "1"
+        if streaming:
+            for name in ("tools/rn_build_vt_stream_encoder.sh", "RedNaviVideo/rn_vt_stream_encoder.m"):
+                files["RedNavi/" + name] = Path(video_root) / name
+        if native:
+            for name in ("tools/rn_compile_vt_encoder.sh", "RedNaviVideo/rn_vt_encoder.m",
+                         "RedNaviVideo/Encoder-Info.plist"):
+                files["RedNavi/" + name] = Path(video_root) / name
+        if streaming or native:
+            for name in ("RedNaviVideo/rn_vk_video_encode.c", "RedNaviVideo/rn_vk_video_encode.h",
+                         "RedNaviVideo/rn_venc_csc_spv.h", "RedNaviMTL/rn_vk.c",
+                         "build/toolchain/vulkan-headers/include/vulkan/vulkan_core.h"):
+                files["RedNavi/" + name] = Path(video_root) / name
+            for pattern in ("*.h", "rn_vk*.inc"):
+                for path in (Path(video_root) / "RedNaviMTL").glob(pattern):
+                    files["RedNavi/RedNaviMTL/" + path.name] = path
         if os.getenv("RN_M2V_INTEGRATED_FX") == "1":
             for name in ("build/fsr314/libRNFSR314.a", "build/fsr314/RNFXVulkan.o",
                          "build/fsr314/FidelityFX-LICENSE.txt", "build/toolchain/vulkan-headers/include/vulkan/vulkan_core.h"):

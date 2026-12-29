@@ -57,6 +57,14 @@ clang -Wall -Wextra -Werror tests/video_client.c -o "$work/video_client"
 "$work/video_client"
 clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -DRN_M2V_VCN -fsyntax-only plugin/plugin_ws.m
 python3 -I tests/video_policy.py
+clang -Wall -Wextra -Werror tests/native_encoder_client.c -o "$work/native_encoder_client"
+"$work/native_encoder_client"
+clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -DRN_M2V_VCN \
+    -DRN_M2V_NATIVE_ENCODERS=1 -fsyntax-only plugin/plugin_ws.m
+clang -fobjc-arc -Wall -Wextra -Werror -framework Security -framework Foundation tests/stardesk_client.m -o "$work/stardesk_client"
+"$work/stardesk_client"
+clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -DRN_M2V_VCN \
+    -DRN_M2V_STARDESK_UID=501 '-DRN_STARDESK_DENY={0}' '-DRN_STARDESK_ON={0}' -fsyntax-only plugin/plugin_ws.m
 clang -fobjc-arc -Wall -Wextra -Werror -framework Security -framework Foundation tests/simulator_client.m -o "$work/simulator_client"
 "$work/simulator_client"
 clang -fobjc-arc -Wall -Werror -Wno-deprecated-declarations -DRN_M2V_DESKTOP -DRN_M2V_VCN \

@@ -51,9 +51,14 @@ def snapshot(path, deny, clients=HELPERS):
     return (parent.st_ino, *version(st)[1:], int(permitted))
 
 
-def header(root, icon_uid=None, sim_uid=None):
+def header(root, icon_uid=None, sim_uid=None, stardesk_uid=None):
     lines = []
     groups = {'VIDEO': HELPERS}
+    if stardesk_uid is not None:
+        if stardesk_uid < 501 or stardesk_uid != os.getuid() or os.geteuid() != stardesk_uid:
+            raise ValueError('StarDesk opt-in requires the current login user')
+        groups['STARDESK'] = {'StarDesk', 'StarDeskServer', 'com.stardesk.server'}
+        lines.append('#define RN_M2V_STARDESK_UID %d' % stardesk_uid)
     if icon_uid is not None:
         if icon_uid < 501 or icon_uid != os.getuid() or os.geteuid() != icon_uid:
             raise ValueError('icon opt-in requires the current login user')
@@ -76,4 +81,5 @@ def header(root, icon_uid=None, sim_uid=None):
 if __name__ == '__main__':
     uid = os.getuid() if os.getenv('RN_M2V_USER_ICONS') == '1' else None
     sim = os.getuid() if os.getenv('RN_M2V_SIMULATOR') == '1' else None
-    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid, sim), encoding='ascii')
+    host = os.getuid() if os.getenv('RN_M2V_STARDESK') == '1' else None
+    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid, sim, host), encoding='ascii')

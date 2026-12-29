@@ -76,7 +76,7 @@ int main(int argc, const char *argv[]) {
             assert(!rn_sim_requirement(paths[i], 501, 0, 501));
             assert(!rn_sim_requirement(paths[i], 502, 502, 501));
             CFStringRef spec = rn_sim_requirement(paths[i], 501, 501, 501);
-            assert(spec && !rn_sim_signed(spec));
+            assert(spec && !rn_process_satisfies_requirement(spec));
             SecRequirementRef requirement = NULL;
             assert(!SecRequirementCreateWithString(spec, kSecCSDefaultFlags, &requirement));
             for (int j = 0; j < argc - 1; ++j) {

@@ -2619,6 +2619,13 @@ static dispatch_data_t rn_map_system_library(NSString *path) {
     rn_populate_texture(out, self, tex, desc);
     out.iosurface = surface;
     out.iosurfacePlane = plane;
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN) && defined(RN_M2V_STARDESK_UID) && RN_M2V_STARDESK_UID >= 501
+    static dispatch_once_t firstSurface;
+    dispatch_once(&firstSurface, ^{
+        extern void rn_m2v_note_stream_surface(unsigned long, unsigned long, unsigned long);
+        rn_m2v_note_stream_surface(desc.width, desc.height, desc.pixelFormat);
+    });
+#endif
     return out;
 }
 - (id)newTextureWithBytesNoCopy:(void *)pointer length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)desc deallocator:(void (^)(void *, NSUInteger))deallocator {

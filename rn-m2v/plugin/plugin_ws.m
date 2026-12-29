@@ -168,7 +168,7 @@ static BOOL simulatorIdentity(BOOL *isDiscovery, BOOL *isHost) {
         if (!_NSGetExecutablePath(path, &size)) {
             discovery = !strcmp(path, RN_SIM_DISCOVERY);
             host = !strcmp(path, RN_SIM_METAL_HOST);
-            verified = rn_sim_signed(rn_sim_requirement(path, getuid(), geteuid(), RN_M2V_SIM_UID));
+            verified = rn_process_satisfies_requirement(rn_sim_requirement(path, getuid(), geteuid(), RN_M2V_SIM_UID));
         }
     });
     if (isDiscovery) *isDiscovery = discovery;
@@ -193,6 +193,111 @@ static BOOL simulatorWorker(void) {
         return NO;
     return unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_SIM_DENY) &&
            unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_SIM_ON);
+}
+#endif
+
+#if defined(RN_M2V_STARDESK_UID) && RN_M2V_STARDESK_UID >= 501
+#include "stardesk_client.h"
+
+// A real stream may need CVMetalTextureCache before the first VT session.
+// Startup capability tests can encode synthetic buffers without this step.
+static BOOL starDeskClient(void) {
+    uid_t uid = getuid(), euid = geteuid();
+    if (uid != RN_M2V_STARDESK_UID || euid != RN_M2V_STARDESK_UID) return NO;
+    char path[PATH_MAX];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size)) return NO;
+    CFStringRef requirement = rn_stardesk_requirement(path, uid, euid, RN_M2V_STARDESK_UID);
+    if (!requirement || getenv("RN_VIDEO_DISABLE") ||
+        !rn_stardesk_switch_clear("/Users/Shared/rednavi-off") ||
+        !rn_stardesk_switch_clear("/Users/Shared/rednavi-stardesk-off") ||
+        !unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_STARDESK_DENY) ||
+        !unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_STARDESK_ON)) return NO;
+    static dispatch_once_t once;
+    static BOOL verified;
+    dispatch_once(&once, ^{ verified = rn_process_satisfies_requirement(requirement); });
+    return verified;
+}
+
+static BOOL starDeskMetal(void) {
+    return starDeskClient() && rn_stardesk_switch_clear("/Users/Shared/rednavi-stardesk-metal-off");
+}
+
+void rn_m2v_note_stream_surface(unsigned long width, unsigned long height, unsigned long format) {
+    if (starDeskMetal())
+        os_log(OS_LOG_DEFAULT, "rn-m2v: StarDesk first Metal surface %lux%lu fmt=%lu", width, height, format);
+}
+
+static void registerStarDeskEncoder(void) {
+    if (!starDeskClient() || !rn_stardesk_environment_enabled() ||
+        !rn_stardesk_switch_clear("/Users/Shared/rednavi-vt-encoder-off")) return;
+
+    Dl_info image = {0};
+    if (!dladdr((const void *)registerStarDeskEncoder, &image) || !image.dli_fname || image.dli_fname[0] != '/') {
+        os_log_error(OS_LOG_DEFAULT, "rn-m2v: could not locate the StarDesk encoder module directory");
+        return;
+    }
+    NSString *dir = [@(image.dli_fname) stringByDeletingLastPathComponent];
+    NSString *module = [dir stringByAppendingPathComponent:@"librn_venc.dylib"];
+    // The process-local encoder factory remains registered for this process.
+    void *lib = dlopen(module.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST);
+    if (!lib) {
+        os_log_error(OS_LOG_DEFAULT, "rn-m2v: StarDesk encoder module unavailable: %{public}s", dlerror());
+        return;
+    }
+    OSStatus (*start)(void) = dlsym(lib, "RedNaviVTRegisterEncoders");
+    if (!start) {
+        os_log_error(OS_LOG_DEFAULT, "rn-m2v: StarDesk encoder registration entry point unavailable");
+        return;
+    }
+    OSStatus result = start();
+    if (result)
+        os_log_error(OS_LOG_DEFAULT, "rn-m2v: StarDesk encoder registration failed (%d)", (int)result);
+    else
+        os_log(OS_LOG_DEFAULT, "rn-m2v: StarDesk encoder registered");
+}
+#endif
+
+#if defined(RN_M2V_NATIVE_ENCODERS)
+#include "native_encoder_client.h"
+
+static BOOL nativeEncoderAllowed(void) {
+    const char *name = videoExecutable();
+    if (!rn_native_encoder_client(name, getuid(), geteuid(), getgid(), getegid()) ||
+        !rn_native_encoder_enabled() || issetugid()) return NO;
+    struct stat st;
+    const char *const stops[] = {"/Users/Shared/rednavi-off", "/Users/Shared/rednavi-vt-encoder-off",
+                                 "/Users/Shared/rednavi-vt-native-off"};
+    for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); ++i)
+        if (!lstat(stops[i], &st) || errno != ENOENT) return NO;
+    NSString *client = [NSString stringWithUTF8String:name];
+    return client && !excluded(@"/Users/Shared/rednavi-deny", client) &&
+        !excluded(@"/Users/Shared/rednavi-on", [@"!" stringByAppendingString:client]);
+}
+
+// The loader owns an ObjC bundle, while VideoToolbox keeps the factory for
+// the rest of this process. Pin the provider and resolve its own entry only.
+static void registerNativeEncoders(NSString *resources) {
+    NSString *provider = [resources stringByAppendingPathComponent:
+        @"RedNaviVCNEncoder.bundle/Contents/MacOS/RedNaviVCNEncoder"];
+    void *lib = dlopen(provider.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+    OSStatus (*start)(void) = lib ? dlsym(lib, "RedNaviVTRegisterEncoders") : NULL;
+    OSStatus result = start ? start() : -12908;
+    if (getenv("RN_M2V_DIAGNOSTICS"))
+        fprintf(stderr, "rn-m2v native encoder registration %d\n", (int)result);
+}
+
+// An observer installed during NSBundle loading can miss that very load.
+// Only publish factories when the client already links VideoToolbox. Do
+// not enumerate codecs, create a session or wait on another queue here.
+// The native provider has its own nonblocking recursion guard.
+static void prepareNativeEncoders(void) {
+    if (!dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo") || !nativeEncoderAllowed()) return;
+    Dl_info image = {0};
+    if (!dladdr((const void *)prepareNativeEncoders, &image) || !image.dli_fname || image.dli_fname[0] != '/') return;
+    NSString *mac = @(image.dli_fname).stringByDeletingLastPathComponent;
+    NSString *resources = [mac.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Resources"];
+    registerNativeEncoders(resources);
 }
 #endif
 
@@ -276,6 +381,9 @@ static BOOL desktopClient(void) {
         return !excluded(@"/Users/Shared/rednavi-deny", @"WindowServer") &&
                !excluded(@"/Users/Shared/rednavi-on", @"!WindowServer");
     }
+#if defined(RN_M2V_VCN) && defined(RN_M2V_STARDESK_UID) && RN_M2V_STARDESK_UID >= 501
+    if (starDeskMetal()) return YES;
+#endif
 #if defined(RN_M2V_VCN) && defined(RN_M2V_ICON_UID) && RN_M2V_ICON_UID >= 501
     if (userIconRenderer()) return YES;
 #endif
@@ -400,6 +508,9 @@ static rn_m2v_device *handle(id obj, SEL sel) {
         rn_m2v_compositor_mirrors([owner rnHandle]);
 #endif
     objc_setAssociatedObject(self, &ownerKey, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN) && defined(RN_M2V_STARDESK_UID) && RN_M2V_STARDESK_UID >= 501
+    if (starDeskMetal()) os_log(OS_LOG_DEFAULT, "rn-m2v: StarDesk Metal device ready");
+#endif
 #ifdef RN_M2V_FX314
     if (RNM2VFXClient() && !RNM2VFXAttach(self, owner)) return nil;
 #endif
@@ -410,6 +521,13 @@ static rn_m2v_device *handle(id obj, SEL sel) {
 __attribute__((constructor)) static void register_device(void) {
 #ifdef RN_M2V_DESKTOP
     @autoreleasepool {
+#if defined(RN_M2V_VCN) && defined(RN_M2V_STARDESK_UID) && RN_M2V_STARDESK_UID >= 501
+        // Resolve the process-local encoder before the client probes VT.
+        registerStarDeskEncoder();
+#endif
+#if defined(RN_M2V_VCN) && defined(RN_M2V_NATIVE_ENCODERS)
+        prepareNativeEncoders();
+#endif
         if (!desktopClient()) return;
     }
 #else
