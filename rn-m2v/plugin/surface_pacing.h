@@ -71,12 +71,55 @@ static BOOL runStrips(id<MTLDevice> device, id<MTLCommandQueue> queue,
     return YES;
 }
 
+// A Mach port can return a different CF object for the same mapping. The
+// import cache keeps the original mapping alive, not necessarily this alias.
+static BOOL checkSurfaceAlias(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                              MTLTextureDescriptor *td, IOSurfaceRef src) {
+    mach_port_t port = IOSurfaceCreateMachPort(src);
+    if (!MACH_PORT_VALID(port)) return NO;
+    IOSurfaceRef alias = IOSurfaceLookupFromMachPort(port);
+    mach_port_deallocate(mach_task_self(), port);
+    if (!alias) return NO;
+    if (alias == src || IOSurfaceGetID(alias) != IOSurfaceGetID(src) ||
+        IOSurfaceGetBaseAddress(alias) != IOSurfaceGetBaseAddress(src)) {
+        CFRelease(alias);
+        fprintf(stderr, "could not create distinct wrappers for one IOSurface mapping\n");
+        return NO;
+    }
+    __weak id observed = (__bridge id)alias;
+    @autoreleasepool {
+        id<MTLTexture> texture = [device newTextureWithDescriptor:td iosurface:alias plane:0];
+        CFRelease(alias);
+        // Fail safely on a borrowed pointer, before calling into the encoder.
+        if (!texture || !observed || (__bridge id)texture.iosurface != observed) {
+            fprintf(stderr, "texture lost its IOSurface wrapper after a cache hit\n");
+            return NO;
+        }
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return NO;
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted ||
+            !checkPixel(src, td.width/2, td.height/2, 0xff00ff00)) return NO;
+    }
+    puts("IOSurface alias: independent wrapper survived cache hit and render pass");
+    return YES;
+}
+
 static BOOL runSurfacePacing(id<MTLDevice> device, id<MTLCommandQueue> queue,
                              MTLTextureDescriptor *td, IOSurfaceRef src, IOSurfaceRef dst) {
     id<MTLTexture> writer = [device newTextureWithDescriptor:td iosurface:src plane:0];
     id<MTLTexture> reader = [device newTextureWithDescriptor:td iosurface:src plane:0];
     id<MTLTexture> output = [device newTextureWithDescriptor:td iosurface:dst plane:0];
     if (!writer || !reader || !output) return NO;
+    if (!checkSurfaceAlias(device, queue, td, src)) return NO;
     const NSUInteger w = td.width, h = td.height;
     enum { warmup = 10, frames = 80 };
     double clear[frames], copy[frames], pair[frames];

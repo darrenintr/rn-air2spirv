@@ -542,6 +542,10 @@ static void rn_apply_buffer_options(RedNaviM2VBuffer *out, MTLResourceOptions op
     }
     return self;
 }
+- (rn_m2v_buffer *)rnBufferForCommand:(RedNaviM2VCommandBuffer *)command {
+    if (_heap) [command rnHold:self];
+    return self.handle;
+}
 - (void)dealloc {
     if (_handle) {
         rn_m2v_buffer_release(_handle);
@@ -951,12 +955,28 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
     }
     return self;
 }
+- (rn_m2v_texture *)rnTextureForCommand:(RedNaviM2VCommandBuffer *)command {
+#ifdef RN_M2V_DCN_TARGETS
+    if (_iosurface) [command rnCheckTargetReader:self];
+#endif
+    if (_heap || _parentTexture || _buffer) [command rnHold:self];
+    return self.handle;
+}
+- (void)setIosurface:(IOSurfaceRef)surface {
+    // Equal surface IDs and mappings can have distinct CF wrappers. On a
+    // cache hit the runtime keeps the first wrapper and releases the new
+    // import guard. Keep this texture's exact wrapper for later encoders.
+    if (_iosurface == surface) return;
+    if (surface) CFRetain(surface);
+    if (_iosurface) CFRelease(_iosurface);
+    _iosurface = surface;
+}
 - (void)dealloc {
     if (_handle) {
         rn_m2v_texture_release(_handle);
         _handle = NULL;
     }
-    // The imported block owns the retained surface until runtime retirement.
+    if (_iosurface) CFRelease(_iosurface);
 }
 - (uint64_t)globalTraceObjectID { return _traceID; }
 - (uint64_t)uniqueIdentifier { return _traceID; }
@@ -1942,6 +1962,15 @@ static char g_rn_assertions_key;
     NSString *cache = [NSTemporaryDirectory() stringByAppendingPathComponent:@"rn-m2v-plugin-cache"];
     if (!cache || ![[NSFileManager defaultManager] createDirectoryAtPath:cache withIntermediateDirectories:YES attributes:nil error:NULL])
         cache = nil; // A sandboxed client may have no writable cache directory.
+#if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
+    // The environment is process-wide. Only the admitted, signed Metal host
+    // opts in, once, before any of its devices opens the ICD.
+    static dispatch_once_t simCacheOnce;
+    dispatch_once(&simCacheOnce, ^{
+        if (rn_sim_configure_nir_cache(rn_sim_metal_host()))
+            os_log(rn_log(), "rn-m2v simulator requested RADV NIR cache");
+    });
+#endif
     if (rn_m2v_open(loader.UTF8String, icd.UTF8String, cache.UTF8String, &_rnHandle, g_err, sizeof(g_err))) {
         os_log_error(rn_log(), "rn-m2v open failed: %{public}s", g_err);
         return nil;
