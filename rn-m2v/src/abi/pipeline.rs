@@ -1,5 +1,71 @@
 use super::*;
+use metal2vulkan::{error::Error as LibraryError, library::Function as ShaderFunction};
 use metal2vulkan_runtime::{BindingAccess, Stage};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+// Repeated pipeline, function and reflection queries otherwise scan the
+// whole library each time. Keep only successfully resolved table indices.
+// No guest strings, shader modules or function constants are retained.
+const RECENT_FUNCTIONS: usize = 16;
+pub(super) struct FunctionCache {
+    next: AtomicU32,
+    slots: [AtomicU32; RECENT_FUNCTIONS],
+}
+
+impl FunctionCache {
+    fn new() -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            // Library::len() is u32, so u32::MAX cannot be a valid index.
+            slots: [const { AtomicU32::new(u32::MAX) }; RECENT_FUNCTIONS],
+        }
+    }
+}
+
+impl LibraryHandle {
+    fn new(library: Library) -> Self {
+        Self {
+            library,
+            functions: FunctionCache::new(),
+        }
+    }
+
+    #[inline]
+    fn function(&self, name: &str) -> Result<ShaderFunction, LibraryError> {
+        // A short table is already cheap to scan.
+        if self.library.len() < 64 {
+            return self.library.function(name);
+        }
+        // Only the cache changes. The library is immutable and every
+        // candidate must match the full name, so a concurrent replacement
+        // or stale cursor can only cost a cache miss.
+        let cache = &self.functions;
+        let next = cache.next.load(Relaxed) as usize;
+        for back in 1..=RECENT_FUNCTIONS {
+            let at = (next + RECENT_FUNCTIONS - back) % RECENT_FUNCTIONS;
+            let i = cache.slots[at].load(Relaxed);
+            if i == u32::MAX {
+                break;
+            }
+            if self
+                .library
+                .functions()
+                .nth(i as usize)
+                .is_some_and(|f| f.name == name)
+            {
+                return self.library.function_at(i);
+            }
+        }
+        // Upstream rejects duplicate names as ambiguous. Never populate an
+        // entry by enumeration, and leave misses and errors uncached.
+        let f = self.library.function(name)?;
+        cache.slots[next].store(f.index(), Relaxed);
+        cache
+            .next
+            .store(((next + 1) % RECENT_FUNCTIONS) as u32, Relaxed);
+        Ok(f)
+    }
+}
 
 fn render_may_write(unbound: bool, mut slots: impl Iterator<Item = (u32, BindingAccess)>) -> bool {
     unbound || slots.any(|(_, access)| access != BindingAccess::ReadOnly)
@@ -41,7 +107,7 @@ pub unsafe extern "C" fn rn_m2v_library_new(
     // as AIR only parses a rejected module twice and loses the container error.
     match Library::parse(slice) {
         Ok(library) => {
-            unsafe { *out = Box::into_raw(Box::new(LibraryHandle { library })) };
+            unsafe { *out = Box::into_raw(Box::new(LibraryHandle::new(library))) };
             0
         }
         Err(e) => fail(err, errlen, format!("library: {e}")),
@@ -88,7 +154,7 @@ pub unsafe extern "C" fn rn_m2v_library_install_name(
 pub unsafe extern "C" fn rn_m2v_library_function_count(library: *mut LibraryHandle) -> u32 {
     library
         .as_ref()
-        .map(|library| library.library.functions().count() as u32)
+        .map(|library| library.library.len())
         .unwrap_or(0)
 }
 
@@ -120,7 +186,7 @@ pub unsafe extern "C" fn rn_m2v_function_type(
     let Ok(name) = cstr(name) else {
         return -1;
     };
-    match library.library.function(name).map(|f| f.info().stage) {
+    match library.function(name).map(|f| f.info().stage) {
         Ok(FunctionStage::Vertex) => 1,
         Ok(FunctionStage::Fragment) => 2,
         Ok(FunctionStage::Kernel) => 3,
@@ -175,7 +241,7 @@ pub(super) fn constants(
 }
 
 fn stage_with(
-    library: &Library,
+    library: &LibraryHandle,
     name: &str,
     constants: FunctionConstantValues,
 ) -> Result<StageSource, String> {
@@ -186,7 +252,7 @@ fn stage_with(
     Ok(StageSource::Function(descriptor))
 }
 
-fn stage(library: &Library, name: &str) -> Result<StageSource, String> {
+fn stage(library: &LibraryHandle, name: &str) -> Result<StageSource, String> {
     stage_with(library, name, FunctionConstantValues::defaults())
 }
 
@@ -333,7 +399,7 @@ pub unsafe extern "C" fn rn_m2v_compute_configured(
     let mut leases = None;
     let result = cstr(name)
         .map_err(str::to_string)
-        .and_then(|name| stage_with(&library.library, name, constants(values, count)?))
+        .and_then(|name| stage_with(library, name, constants(values, count)?))
         .and_then(|kernel| {
             let mut desc = ComputePipelineDescriptor::new(kernel);
             if let Some(k) = config.as_ref() {
@@ -393,8 +459,8 @@ pub unsafe extern "C" fn rn_m2v_render_pipeline(
     };
     let mut leases = None;
     let result = (|| {
-        let vertex = stage(&library.library, cstr(vertex).map_err(str::to_string)?)?;
-        let fragment = stage(&library.library, cstr(fragment).map_err(str::to_string)?)?;
+        let vertex = stage(library, cstr(vertex).map_err(str::to_string)?)?;
+        let fragment = stage(library, cstr(fragment).map_err(str::to_string)?)?;
         let mut descriptor = RenderPipelineDescriptor::new(vertex);
         descriptor.fragment = Some(fragment);
         descriptor.color_attachments[0] =
@@ -472,7 +538,7 @@ pub unsafe extern "C" fn rn_m2v_render_pipeline_ex(
     let mut leases = None;
     let result = (|| {
         let vertex = stage_with(
-            &vertex_library.library,
+            vertex_library,
             cstr(vertex).map_err(str::to_string)?,
             constants(vertex_constants, vertex_constant_count)?,
         )?;
@@ -482,7 +548,7 @@ pub unsafe extern "C" fn rn_m2v_render_pipeline_ex(
                 .as_ref()
                 .ok_or("fragment library is null")?;
             descriptor.fragment = Some(stage_with(
-                &fragment_library.library,
+                fragment_library,
                 cstr(fragment).map_err(str::to_string)?,
                 constants(fragment_constants, fragment_constant_count)?,
             )?);
@@ -604,7 +670,7 @@ pub unsafe extern "C" fn rn_m2v_render_configured(
     let mut leases = None;
     let result = (|| {
         let vertex = stage_with(
-            &vertex_library.library,
+            vertex_library,
             cstr(vertex).map_err(str::to_string)?,
             constants(vertex_constants, vertex_constant_count)?,
         )?;
@@ -614,7 +680,7 @@ pub unsafe extern "C" fn rn_m2v_render_configured(
                 .as_ref()
                 .ok_or("fragment library is null")?;
             descriptor.fragment = Some(stage_with(
-                &fragment_library.library,
+                fragment_library,
                 cstr(fragment).map_err(str::to_string)?,
                 constants(fragment_constants, fragment_constant_count)?,
             )?);
@@ -696,6 +762,171 @@ pub unsafe extern "C" fn rn_m2v_render_configured(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(i: u32) -> String {
+        format!("render_kernel_{i}{}", "_arg".repeat((i % 7) as usize))
+    }
+
+    // Make an owned, CPU-only AIR module with varied function name lengths.
+    fn library(n: u32, duplicate: bool) -> Library {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut ir = String::from("!0 = !{}\n");
+        let mut entries = Vec::new();
+        for i in 0..n {
+            let name = entry(i);
+            let id = i + 1;
+            ir.push_str(&format!(
+                "define void @{name}() {{ ret void }}\n!{id} = !{{ptr @{name}, !0, !0}}\n"
+            ));
+            entries.push(format!("!{id}"));
+        }
+        if duplicate {
+            // A single symbol exported in two lists yields two table entries.
+            ir.push_str("!air.visible = !{!1}\n");
+        }
+        ir.push_str(&format!("!air.kernel = !{{{}}}\n", entries.join(", ")));
+        let mut clang = Command::new("clang")
+            .args([
+                "-c",
+                "-emit-llvm",
+                "-Wno-override-module",
+                "-x",
+                "ir",
+                "-",
+                "-o",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        clang
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(ir.as_bytes())
+            .unwrap();
+        let bytes = clang.wait_with_output().unwrap();
+        assert!(bytes.status.success());
+        Library::from_air(&bytes.stdout).unwrap()
+    }
+
+    #[test]
+    fn function_lookup_preserves_ambiguity_and_missing_name_errors() {
+        use metal2vulkan::error::DescriptorError;
+        let tiny = LibraryHandle::new(library(2, false));
+        assert_eq!(tiny.function(&entry(1)), tiny.library.function(&entry(1)));
+        assert_eq!(tiny.functions.next.load(Relaxed), 0);
+
+        let mut h = LibraryHandle::new(library(64, true));
+        assert_eq!(unsafe { rn_m2v_library_function_count(&mut h) }, 65);
+        let valid = std::ffi::CString::new(entry(3)).unwrap();
+        let ambiguous = entry(0);
+        assert!(matches!(
+            h.function(&ambiguous),
+            Err(LibraryError::InvalidDescriptor(
+                DescriptorError::AmbiguousEntry { .. }
+            ))
+        ));
+        for _ in 0..2 {
+            for name in ["", "missing", &ambiguous, &"x".repeat(4096)] {
+                assert_eq!(h.function(name), h.library.function(name));
+            }
+            let bad = [0xffu8, 0];
+            assert_eq!(
+                unsafe { rn_m2v_function_type(&mut h, bad.as_ptr().cast()) },
+                -1
+            );
+            assert_eq!(h.function(&entry(3)), h.library.function(&entry(3)));
+            assert_eq!(unsafe { rn_m2v_function_type(&mut h, valid.as_ptr()) }, 3);
+            assert_eq!(h.functions.slots[0].load(Relaxed), 3);
+            assert_eq!(h.functions.next.load(Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn function_lookup_rechecks_evicted_names_under_contention() {
+        let h = LibraryHandle::new(library(128, false));
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for first in [0, 64] {
+                let h = &h;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for i in (first..first + 64).cycle().take(1024) {
+                        let name = entry(i);
+                        assert_eq!(h.function(&name), h.library.function(&name));
+                    }
+                });
+            }
+        });
+        for f in h.library.functions() {
+            assert_eq!(h.function(f.name), h.library.function(f.name));
+            assert!(stage(&h, f.name).is_ok());
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark, run in release mode with --ignored --nocapture"]
+    fn bench_library_functions() {
+        use std::{hint::black_box, time::Instant};
+        for n in [2, 64, 256, 1024] {
+            let lib = library(n, false);
+            let names: Vec<_> = lib.functions().map(|f| f.name.to_owned()).collect();
+            for (queries, distinct) in [
+                (1, 1),
+                (2, 1),
+                (2, 2),
+                (4, 1),
+                (16, 1),
+                (256, 1),
+                (256, 2),
+                (256, 16),
+                (256, 256),
+            ] {
+                if distinct > names.len() {
+                    continue;
+                }
+                let rounds = (131072 / (n as usize).isqrt() / queries).max(16);
+                let mut samples = [[0.0; 7]; 2];
+                for r in 0..7 {
+                    for s in [r % 2, 1 - r % 2] {
+                        let start = Instant::now();
+                        for _ in 0..rounds {
+                            // Each batch starts with the same already-parsed library.
+                            // Include handle creation, initial lookup and destruction.
+                            if s == 0 {
+                                let l = lib.clone();
+                                for i in 0..queries {
+                                    black_box(
+                                        l.function(black_box(names[i % distinct].as_str()))
+                                            .unwrap(),
+                                    );
+                                }
+                            } else {
+                                let h = LibraryHandle::new(lib.clone());
+                                for i in 0..queries {
+                                    black_box(
+                                        h.function(black_box(names[i % distinct].as_str()))
+                                            .unwrap(),
+                                    );
+                                }
+                            }
+                        }
+                        samples[s][r] =
+                            start.elapsed().as_secs_f64() * 1e9 / (rounds * queries) as f64;
+                    }
+                }
+                for sample in &mut samples {
+                    sample.sort_by(f64::total_cmp);
+                }
+                eprintln!("functions={n} queries={queries} distinct={distinct} scan={:.2} cached={:.2} ns/query (median of 7)",
+                          samples[0][3], samples[1][3]);
+            }
+        }
+    }
 
     #[test]
     fn render_access_covers_both_stages_and_unbound_writes() {
@@ -783,18 +1014,14 @@ impl Function {
             return Ok(None);
         };
         Ok(Some(stage_with(
-            &lib.library,
+            lib,
             cstr(self.name)?,
             constants(self.values, self.count)?,
         )?))
     }
     pub(super) unsafe fn linked(&self) -> Result<LinkedFunction, String> {
         let lib = self.library.as_ref().ok_or("missing linked library")?;
-        let mut f = LinkedFunction::new(
-            lib.library
-                .function(cstr(self.name)?)
-                .map_err(|e| e.to_string())?,
-        );
+        let mut f = LinkedFunction::new(lib.function(cstr(self.name)?).map_err(|e| e.to_string())?);
         f.constants = constants(self.values, self.count)?;
         f.precompiled = self.binary != 0;
         f.specialized = self.specialized != 0;

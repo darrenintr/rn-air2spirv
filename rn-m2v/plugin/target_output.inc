@@ -12,26 +12,22 @@ static _Atomic unsigned long long rnPasses, rnLoads, rnCandidates, rnSnapshotTri
     rnSnapshotCopies, rnJoinedCopies, rnCopyRefusals, rnSnapshotReady, rnPoolDenied, rnDirectTries;
 #define RN_DCN_COUNT(counter) ((void)atomic_fetch_add_explicit(&(counter),1,memory_order_relaxed))
 
-// A snapshot never substitutes an attachment. It reads the final stored
-// image, including all pixels retained by LOAD, after the pass has ended.
-static BOOL rnEligibleTarget(MTLRenderPassDescriptor *desc, id device, BOOL native, BOOL snapshot) {
-    if (!desc || desc.depthAttachment.texture || desc.stencilAttachment.texture ||
-        desc.visibilityResultBuffer || (desc.renderTargetWidth && (!native || desc.renderTargetWidth != 1920)) ||
-        (desc.renderTargetHeight && (!native || desc.renderTargetHeight != 1080)) ||
-        desc.renderTargetArrayLength > 1 || desc.rasterizationRateMap ||
-        [desc getSamplePositions:NULL count:0]) return NO;
-    for (unsigned i = 1; i < 8; ++i)
-        if (desc.colorAttachments[i].texture || desc.colorAttachments[i].resolveTexture) return NO;
-    MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[0];
-    RedNaviM2VTexture *tex = (id)att.texture;
-    if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != device ||
+// The encoder already checked the device, attachment count, resolves,
+// visibility buffer and sample positions. LOAD is native snapshot only.
+static BOOL rnEligibleTarget(RedNaviM2VTexture *tex, MTLRenderPassColorAttachmentDescriptor *att,
+                             const rn_m2v_render_pass_info *pass, BOOL native) {
+    MTLLoadAction load = att.loadAction;
+    if ((load != MTLLoadActionClear &&
+         !(native && (load == MTLLoadActionDontCare || load == MTLLoadActionLoad))) ||
+        att.storeAction != MTLStoreActionStore || att.storeActionOptions ||
+        att.level || att.slice || att.depthPlane ||
+        (pass->render_target_width && (!native || pass->render_target_width != 1920)) ||
+        (pass->render_target_height && (!native || pass->render_target_height != 1080)) ||
+        pass->render_target_array_length > 1 ||
         !tex.handle || tex.parentTexture || tex.buffer || tex.heap || tex.iosurfacePlane ||
-        att.resolveTexture || att.level || att.slice || att.depthPlane ||
-        (att.loadAction != MTLLoadActionClear && !(native && att.loadAction == MTLLoadActionDontCare) &&
-         !(snapshot && att.loadAction == MTLLoadActionLoad)) || att.storeAction != MTLStoreActionStore ||
-        att.storeActionOptions || tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
         tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.depth != 1 ||
-        tex.mipmapLevelCount != 1 || tex.arrayLength != 1 || tex.width != 1920 || tex.height != 1080 ||
+        tex.mipmapLevelCount != 1 || tex.arrayLength != 1 ||
         (!(tex.usage & MTLTextureUsageRenderTarget) && (!native || tex.usage)) || (tex.usage & MTLTextureUsageShaderWrite))
         return NO;
     MTLTextureSwizzleChannels sw = tex.swizzle, identity = MTLTextureSwizzleChannelsDefault;
@@ -127,13 +123,15 @@ void RNM2VEnableTargets(id device) {
     @synchronized (self) {
         if (![self prepare:device native:native]) { RN_DCN_COUNT(rnPoolDenied); return nil; }
         IOSurfaceRef surface = texture.iosurface;
-        RNM2VOutputLease *output = [RNM2VOutputLease new];
-        output.surfaceObject = (__bridge id)surface;
         struct rn_target_ticket ticket = {};
         int granted = _count > 3 ? rn_target_begin_wide(_link,IOSurfaceGetID(surface),_va,&ticket)
                     : native ? rn_target_begin_native(_link,IOSurfaceGetID(surface),_va,&ticket)
                              : rn_target_begin(_link,IOSurfaceGetID(surface),_va,&ticket);
         if (!granted || ticket.slot >= _count) return nil;
+        // An unobserved plane or a busy pool doesn't need an ObjC lease.
+        RNM2VOutputLease *output = [RNM2VOutputLease new];
+        if (!output) { [self cancel:ticket uncertain:NO]; return nil; }
+        output.surfaceObject = (__bridge id)surface;
         if (native) {
             output.original = texture;
             output.buffer = _buffers[ticket.slot];

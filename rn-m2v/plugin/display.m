@@ -6,18 +6,36 @@ static NSError *publicationError(NSString *message, NSInteger code) {
                            userInfo:@{NSLocalizedDescriptionKey:message}];
 }
 
+typedef NS_ENUM(uint8_t, RNM2VPresentationMode) {
+    RNM2VPresentNow,
+    RNM2VPresentAtTime,
+    RNM2VPresentAfterDuration,
+};
+
+static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode, CFTimeInterval time) {
+    switch (mode) {
+    case RNM2VPresentNow: [drawable present]; break;
+    case RNM2VPresentAtTime: [drawable presentAtTime:time]; break;
+    case RNM2VPresentAfterDuration: [drawable presentAfterMinimumDuration:time]; break;
+    }
+}
+
 @implementation RNM2VFrame {
     // Keep a sole output strongly held inline. Only multiple distinct
     // IOSurface IDs need the dictionary.
     id _singleWrite;
-    IOSurfaceID _singleID;
     NSMutableDictionary<NSNumber *, id> *_writes;
+    // Most presenting commands have one drawable. Keep it and its timing
+    // inline, and allocate the collections only for additional drawables.
+    id<MTLDrawable> _firstDrawable;
+    CFTimeInterval _firstTime;
     NSMutableArray<dispatch_block_t> *_presentations;
     NSHashTable *_drawables;
-    BOOL _consumed;
     id _output;
-    BOOL _mirrored;
     BOOL (^_publishOutput)(IOSurfaceRef, uint32_t);
+    IOSurfaceID _singleID;
+    RNM2VPresentationMode _firstMode;
+    BOOL _consumed, _mirrored;
 }
 
 - (BOOL)hasSurfaceWrites { return _singleWrite || _writes; }
@@ -53,23 +71,31 @@ static NSError *publicationError(NSString *message, NSInteger code) {
 
 - (BOOL)queueDrawable:(id<MTLDrawable>)drawable selector:(SEL)selector time:(CFTimeInterval)time {
     if (_consumed || !drawable || !isfinite(time) || time < 0 ||
-        ![drawable respondsToSelector:selector] || [_drawables containsObject:drawable]) return NO;
-    dispatch_block_t present;
-    if (selector == @selector(present)) present = ^{ [drawable present]; };
-    else if (selector == @selector(presentAtTime:)) present = ^{ [drawable presentAtTime:time]; };
-    else if (selector == @selector(presentAfterMinimumDuration:)) present = ^{ [drawable presentAfterMinimumDuration:time]; };
+        ![drawable respondsToSelector:selector] || drawable == _firstDrawable) return NO;
+    RNM2VPresentationMode mode;
+    if (selector == @selector(present)) mode = RNM2VPresentNow;
+    else if (selector == @selector(presentAtTime:)) mode = RNM2VPresentAtTime;
+    else if (selector == @selector(presentAfterMinimumDuration:)) mode = RNM2VPresentAfterDuration;
     else return NO;
+    if (!_firstDrawable) {
+        _firstDrawable = drawable;
+        _firstMode = mode;
+        _firstTime = time;
+        return YES;
+    }
+    if ([_drawables containsObject:drawable]) return NO;
     if (!_presentations) {
         _presentations = [NSMutableArray new];
         _drawables = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
     }
+    dispatch_block_t present = ^{ presentDrawable(drawable, mode, time); };
     [_drawables addObject:drawable];
     [_presentations addObject:present];
     return YES;
 }
 
 - (BOOL)hasOnlyOutput:(IOSurfaceRef)surface {
-    return !_consumed && surface && !_presentations.count && !_output && _singleWrite == (__bridge id)surface;
+    return !_consumed && surface && !_firstDrawable && !_output && _singleWrite == (__bridge id)surface;
 }
 
 - (void)installOutputForSurface:(IOSurfaceRef)surface mirrored:(BOOL)mirrored publish:(BOOL (^)(IOSurfaceRef, uint32_t))publish {
@@ -85,6 +111,7 @@ static NSError *publicationError(NSString *message, NSInteger code) {
     _consumed = YES;
     _singleWrite = nil;
     _writes = nil;
+    _firstDrawable = nil;
     _presentations = nil;
     _drawables = nil;
 }
@@ -95,14 +122,22 @@ static NSError *publicationError(NSString *message, NSInteger code) {
 
 - (NSError *)publishAfterCompletionForCommand:(const rn_m2v_command *)command {
     if (_consumed) return publicationError(@"frame already retired", 1);
+    if (!_singleWrite && !_writes && !_firstDrawable && !_output && !_publishOutput) {
+        _mirrored = NO;
+        _consumed = YES;
+        return nil;
+    }
     id output = _output;
     BOOL mirrored = _mirrored;
     BOOL (^publish)(IOSurfaceRef, uint32_t) = _publishOutput;
     __attribute__((objc_precise_lifetime)) id single = _singleWrite;
     NSDictionary *writes = _writes;
+    __attribute__((objc_precise_lifetime)) id<MTLDrawable> drawable = _firstDrawable;
+    RNM2VPresentationMode mode = _firstMode;
+    CFTimeInterval time = _firstTime;
     NSArray *presentations = _presentations;
     [self discard];
-    if (output && (!publish || single != output || presentations.count))
+    if (output && (!publish || single != output || drawable))
         return publicationError(@"exclusive output has another consumer or lost its store", 2);
     // The upstream runtime has already copied a non-linear image back into
     // the imported pages. Publish a write unlock *after* the fence, never at
@@ -125,6 +160,7 @@ static NSError *publicationError(NSString *message, NSInteger code) {
         }
         if (command) rn_m2v_command_surface_published(command, IOSurfaceGetID(surface), before, after);
     }
+    if (drawable) presentDrawable(drawable, mode, time);
     for (dispatch_block_t present in presentations) present();
     return nil;
 }

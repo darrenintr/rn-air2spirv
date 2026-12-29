@@ -474,35 +474,47 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     memset(colors, 0, sizeof(colors));
     uint32_t colorCount = 0;
     BOOL anyAttachment = NO;
+    MTLRenderPassColorAttachmentDescriptorArray *attachments = desc.colorAttachments;
+#ifdef RN_M2V_DCN_TARGETS
+    RedNaviM2VTexture *target = nil;
+#endif
     for (NSUInteger i = 0; i < 8; i++) {
-        MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
+        MTLRenderPassColorAttachmentDescriptor *att = attachments[i];
         id raw = att.texture;
+#ifdef RN_M2V_DCN_TARGETS
+        // A resolve-only secondary attachment disqualifies display even
+        // when there's no color texture to pass to the runtime for it.
+        if (target && (raw || att.resolveTexture)) target = nil;
+#endif
         if (!raw) continue;
         RedNaviM2VTexture *tex = (RedNaviM2VTexture *)raw;
         if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != _queue.device ||
             att.level > UINT32_MAX || att.slice > UINT32_MAX || att.depthPlane > UINT32_MAX) {
             [self recordFailure:@"unsupported render color attachment"]; return nil;
         }
-        RedNaviM2VTexture *resTex = nil;
-        if (att.resolveTexture) {
-            resTex = (RedNaviM2VTexture *)att.resolveTexture;
+        RedNaviM2VTexture *resTex = (RedNaviM2VTexture *)att.resolveTexture;
+        if (resTex) {
             if (![resTex isKindOfClass:RedNaviM2VTexture.class] || resTex.device != _queue.device ||
                 att.resolveLevel > UINT32_MAX || att.resolveSlice > UINT32_MAX || att.resolveDepthPlane > UINT32_MAX) {
                 [self recordFailure:@"unsupported render color resolve attachment"]; return nil;
             }
         }
-        rn_hold_texture(self,tex); rn_hold_texture(self,resTex);
-        colors[i].texture = tex.handle;
+#ifdef RN_M2V_DCN_TARGETS
+        if (i == 0 && !resTex && tex.iosurface && tex.width == 1920 && tex.height == 1080)
+            target = tex;
+#endif
+        colors[i].texture = rn_hold_texture(self,tex);
         colors[i].level = (uint32_t)att.level;
         colors[i].slice = (uint32_t)att.slice;
         colors[i].depth_plane = (uint32_t)att.depthPlane;
         colors[i].load_action = (uint32_t)att.loadAction;
         colors[i].store_action = (uint32_t)att.storeAction;
-        colors[i].clear_r = att.clearColor.red;
-        colors[i].clear_g = att.clearColor.green;
-        colors[i].clear_b = att.clearColor.blue;
-        colors[i].clear_a = att.clearColor.alpha;
-        colors[i].resolve_texture = resTex ? resTex.handle : NULL;
+        MTLClearColor clear = att.clearColor;
+        colors[i].clear_r = clear.red;
+        colors[i].clear_g = clear.green;
+        colors[i].clear_b = clear.blue;
+        colors[i].clear_a = clear.alpha;
+        colors[i].resolve_texture = rn_hold_texture(self,resTex);
         colors[i].resolve_level = (uint32_t)att.resolveLevel;
         colors[i].resolve_slice = (uint32_t)att.resolveSlice;
         colors[i].resolve_depth_plane = (uint32_t)att.resolveDepthPlane;
@@ -573,21 +585,22 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
         hasStencil = YES;
         anyAttachment = YES;
     }
-    if (desc.renderTargetWidth > UINT32_MAX || desc.renderTargetHeight > UINT32_MAX ||
-        desc.renderTargetArrayLength > UINT32_MAX || desc.defaultRasterSampleCount > UINT32_MAX) {
+    const NSUInteger width = desc.renderTargetWidth, height = desc.renderTargetHeight;
+    const NSUInteger layers = desc.renderTargetArrayLength, samplesPerPixel = desc.defaultRasterSampleCount;
+    if ((width | height | layers | samplesPerPixel) > UINT32_MAX) {
         [self recordFailure:@"render pass dimensions exceed ABI width"]; return nil;
     }
     rn_m2v_render_pass_info passInfo = {0};
-    passInfo.render_target_width = (uint32_t)desc.renderTargetWidth;
-    passInfo.render_target_height = (uint32_t)desc.renderTargetHeight;
-    passInfo.render_target_array_length = (uint32_t)desc.renderTargetArrayLength;
-    passInfo.default_raster_sample_count = (uint32_t)desc.defaultRasterSampleCount;
-    if (desc.visibilityResultBuffer) {
-        if (![desc.visibilityResultBuffer isKindOfClass:RedNaviM2VBuffer.class] ||
-            ((RedNaviM2VBuffer *)desc.visibilityResultBuffer).device != _queue.device) {
+    passInfo.render_target_width = (uint32_t)width;
+    passInfo.render_target_height = (uint32_t)height;
+    passInfo.render_target_array_length = (uint32_t)layers;
+    passInfo.default_raster_sample_count = (uint32_t)samplesPerPixel;
+    RedNaviM2VBuffer *visibility = (id)desc.visibilityResultBuffer;
+    if (visibility) {
+        if (![visibility isKindOfClass:RedNaviM2VBuffer.class] || visibility.device != _queue.device) {
             [self recordFailure:@"foreign visibility result buffer"]; return nil;
         }
-        passInfo.visibility_result_buffer = rn_hold_buffer(self,(id)desc.visibilityResultBuffer);
+        passInfo.visibility_result_buffer = rn_hold_buffer(self,visibility);
     }
     if (!anyAttachment && (!passInfo.render_target_width || !passInfo.render_target_height)) {
         [self recordFailure:@"unsupported render attachments"]; return nil;
@@ -610,14 +623,17 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
 #endif
         if (pool && native) {
             RN_DCN_COUNT(rnPasses);
-            if (desc.colorAttachments[0].loadAction == MTLLoadActionLoad) RN_DCN_COUNT(rnLoads);
+            if (attachments[0].loadAction == MTLLoadActionLoad) RN_DCN_COUNT(rnLoads);
         }
-        BOOL first = !_frame.hasSurfaceWrites && !_hasEvent && !_encodedPass &&
-                     !_localSets.count && !_queue.rnSets.count;
-        if (pool && first && rnEligibleTarget(desc,_queue.device,native,NO)) {
+        BOOL eligible = pool && target && !hasDepth && !hasStencil && !visibility && !count &&
+                        !desc.rasterizationRateMap && rnEligibleTarget(target,attachments[0],&passInfo,native);
+        // LOAD must keep the original pixels. Only a first full overwrite
+        // may redirect to an empty slot. Never retry a failed lease here.
+        if (eligible && colors[0].load_action != MTLLoadActionLoad &&
+            !_frame.hasSurfaceWrites && !_hasEvent && !_encodedPass &&
+            !_localSets.count && !_queue.rnSets.count) {
             if (native) RN_DCN_COUNT(rnDirectTries);
-            RedNaviM2VTexture *texture = (id)desc.colorAttachments[0].texture;
-            _displayOutput = [pool acquire:texture device:[(RedNaviM2VDevice *)_queue.device rnHandle]
+            _displayOutput = [pool acquire:target device:[(RedNaviM2VDevice *)_queue.device rnHandle]
                                     native:native];
             if (_displayOutput) {
                 colors[0].texture = _displayOutput.texture;
@@ -628,8 +644,8 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
                     colors[0].clear_a = 1;
                 }
             }
-        } else if (pool && native && rnEligibleTarget(desc,_queue.device,YES,YES)) {
-            _snapshotCandidate = (id)desc.colorAttachments[0].texture;
+        } else if (eligible && native) {
+            _snapshotCandidate = target;
             RN_DCN_COUNT(rnCandidates);
         }
     }
@@ -647,18 +663,16 @@ static void dropListener(void *ctx) { @autoreleasepool { (void)CFBridgingRelease
     enc.commands = self;
     [self rnBegin:enc];
     for (NSUInteger i = 0; i < colorCount; i++) {
-        MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
+        MTLRenderPassColorAttachmentDescriptor *att = attachments[i];
         RedNaviM2VTexture *tex = (RedNaviM2VTexture *)att.texture;
         RedNaviM2VTexture *res = (RedNaviM2VTexture *)att.resolveTexture;
-        [enc rnSetColorSurface:tex.iosurface resolveSurface:res.iosurface atIndex:i];
-        BOOL storesColor = (att.storeAction == MTLStoreActionStore ||
-                            att.storeAction == MTLStoreActionStoreAndMultisampleResolve ||
-                            att.storeAction == MTLStoreActionUnknown);
-        BOOL storesResolve = (att.storeAction == MTLStoreActionMultisampleResolve ||
-                              att.storeAction == MTLStoreActionStoreAndMultisampleResolve ||
-                              att.storeAction == MTLStoreActionUnknown);
-        if (tex.iosurface) [_frame writeSurface:tex.iosurface store:storesColor];
-        if (res.iosurface) [_frame writeSurface:res.iosurface store:storesResolve];
+        IOSurfaceRef surface = tex.iosurface, resolve = res.iosurface;
+        if (!surface && !resolve) continue;
+        [enc rnSetColorSurface:surface resolveSurface:resolve atIndex:i];
+        MTLStoreAction store = att.storeAction;
+        BOOL both = store == MTLStoreActionStoreAndMultisampleResolve || store == MTLStoreActionUnknown;
+        if (surface) [_frame writeSurface:surface store:both || store == MTLStoreActionStore];
+        if (resolve) [_frame writeSurface:resolve store:both || store == MTLStoreActionMultisampleResolve];
     }
     return enc;
 }

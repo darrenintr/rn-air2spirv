@@ -1,6 +1,7 @@
 // Real IOSurface + production command/queue code. Replace only the GPU fence
 // operations; this test never loads a Vulkan driver or acquires a display slot.
 #import "objects.h"
+#include <math.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "display:%d: %s\n", __LINE__, #x); abort(); } } while (0)
@@ -41,8 +42,15 @@
 @end
 @implementation TestDrawable
 - (void)present { CHECK(!self.mode); self.mode = 1; if (self.onPresent) self.onPresent(); }
-- (void)presentAtTime:(double)t { CHECK(!self.mode); self.mode = 2; self.time = t; }
-- (void)presentAfterMinimumDuration:(double)t { CHECK(!self.mode); self.mode = 3; self.time = t; }
+- (void)presentAtTime:(double)t { CHECK(!self.mode); self.mode = 2; self.time = t; if (self.onPresent) self.onPresent(); }
+- (void)presentAfterMinimumDuration:(double)t { CHECK(!self.mode); self.mode = 3; self.time = t; if (self.onPresent) self.onPresent(); }
+@end
+
+@interface TestEqualDrawable : TestDrawable
+@end
+@implementation TestEqualDrawable
+- (BOOL)isEqual:(id)other { return [other isKindOfClass:TestEqualDrawable.class]; }
+- (NSUInteger)hash { return 0; }
 @end
 
 static TestCommand *command(RedNaviM2VQueue *queue) {
@@ -136,6 +144,59 @@ static CF_RETURNS_RETAINED IOSurfaceRef createTestSurface(void) {
     return surface;
 }
 
+static void drawablePresentationsTest(void) {
+    RNM2VFrame *empty = [RNM2VFrame new];
+    CHECK(![empty publishAfterCompletion] && [empty publishAfterCompletion]);
+    CHECK(![empty queueDrawable:(id)[TestDrawable new] selector:@selector(present) time:0]);
+
+    RNM2VFrame *frame = [RNM2VFrame new];
+    __weak RNM2VFrame *publishing = frame;
+    __weak TestDrawable *held;
+    __block unsigned order = 0;
+    TestDrawable *next = [TestEqualDrawable new], *last = [TestEqualDrawable new];
+    next.onPresent = ^{ CHECK(order++ == 1); };
+    last.onPresent = ^{ CHECK(order++ == 2); };
+    @autoreleasepool {
+        TestDrawable *first = [TestEqualDrawable new];
+        first.onPresent = ^{
+            CHECK(order++ == 0);
+            CHECK([publishing publishAfterCompletion]);
+            CHECK(![publishing queueDrawable:(id)[TestDrawable new] selector:@selector(present) time:0]);
+        };
+        CHECK(![frame queueDrawable:nil selector:@selector(present) time:0]);
+        CHECK(![frame queueDrawable:(id)first selector:@selector(description) time:0]);
+        CHECK(![frame queueDrawable:(id)[NSObject new] selector:@selector(present) time:0]);
+        CHECK(![frame queueDrawable:(id)first selector:@selector(presentAtTime:) time:NAN]);
+        CHECK(![frame queueDrawable:(id)first selector:@selector(presentAfterMinimumDuration:) time:-1]);
+        CHECK(first != next && [first isEqual:next] && [next isEqual:last]);
+        CHECK([frame queueDrawable:(id)first selector:@selector(presentAfterMinimumDuration:) time:.5]);
+        CHECK(![frame queueDrawable:(id)first selector:@selector(present) time:0]);
+        CHECK([frame queueDrawable:(id)next selector:@selector(presentAtTime:) time:1.25]);
+        CHECK([frame queueDrawable:(id)last selector:@selector(present) time:0]);
+        CHECK(![frame queueDrawable:(id)next selector:@selector(present) time:0]);
+        held = first;
+    }
+    @autoreleasepool {
+        CHECK(held && order == 0);
+        CHECK(![frame publishAfterCompletion]);
+    }
+    CHECK(!held && order == 3 && next.mode == 2 && next.time == 1.25 && last.mode == 1);
+
+    frame = [RNM2VFrame new];
+    IOSurfaceRef surface = createTestSurface();
+    uint32_t seed = IOSurfaceGetSeed(surface);
+    [frame writeSurface:surface store:YES];
+    CHECK([frame hasOnlyOutput:surface]);
+    TestDrawable *drawable = [TestDrawable new];
+    CHECK([frame queueDrawable:(id)drawable selector:@selector(present) time:0]);
+    CHECK(![frame hasOnlyOutput:surface]);
+    [frame installOutputForSurface:surface mirrored:YES publish:^BOOL(IOSurfaceRef s, uint32_t value) {
+        abort();
+    }];
+    CHECK([frame publishAfterCompletion] && !drawable.mode && IOSurfaceGetSeed(surface) == seed);
+    CFRelease(surface);
+}
+
 static void surfaceWritesTest(void) {
     IOSurfaceRef a = createTestSurface(), b = createTestSurface();
     IOSurfaceRef alias = IOSurfaceLookup(IOSurfaceGetID(a));
@@ -195,6 +256,7 @@ int main(void) {
         alarm(12);
         samplePositionsTest();
         compositorQueueTest();
+        drawablePresentationsTest();
         surfaceWritesTest();
         IOSurfaceRef surface = createTestSurface();
         uint32_t seed = IOSurfaceGetSeed(surface);

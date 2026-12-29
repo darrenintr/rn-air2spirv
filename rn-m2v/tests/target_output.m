@@ -3,6 +3,7 @@
 #import "objects.h"
 #import "target_output.h"
 #import "rn_target_transport.h"
+#include <time.h>
 #import <unistd.h>
 
 #define CHECK(e) do { if (!(e)) { fprintf(stderr, "target:%d %s\n", __LINE__, #e); abort(); } } while (0)
@@ -19,6 +20,7 @@ static uint32_t outputSeed;
 static BOOL busy, failPublish, allowLocal, failCopy;
 static dispatch_semaphore_t fence;
 static int failAt;
+static uint32_t expectedColors = 1;
 
 struct rn_target_link *rn_target_open(void) { return (void *)&spare[1]; }
 void rn_target_close(struct rn_target_link *link) {}
@@ -111,7 +113,11 @@ int rn_m2v_command_commit(rn_m2v_command *c, char *err, size_t n) { CHECK(c==(vo
 int rn_m2v_render_begin_samples(rn_m2v_command *cmd, const rn_m2v_render_color_pass *colors, uint32_t n,
         const rn_m2v_render_depth_pass *depth, const rn_m2v_render_stencil_pass *stencil,
         const rn_m2v_render_pass_info *info, const float (*xy)[2], uint32_t count, char *err, size_t len) {
-    CHECK(n==1 && colors && colors[0].texture);
+    CHECK(n==expectedColors && colors && colors[0].texture);
+    if (n > 1) {
+        for (unsigned i=1; i+1<n; ++i) CHECK(!colors[i].texture);
+        CHECK(colors[n-1].texture == original);
+    }
     chosen=colors[0].texture;
     return 0;
 }
@@ -165,7 +171,74 @@ static TestCommand *standard(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *pa
     return cb;
 }
 
-int main(void) {
+// A rejected first clear must never turn into a late snapshot. The same
+// restrictions apply to LOAD even though only the late path can handle it.
+static void checkExclusions(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *base) {
+    const unsigned requests = nativeRequests, copies = snapshots;
+    for (unsigned load = 0; load < 2; ++load) {
+        for (unsigned i = 0; i < 12; ++i) {
+            MTLRenderPassDescriptor *pass = [base copy];
+            MTLRenderPassColorAttachmentDescriptor *color = pass.colorAttachments[0];
+            color.loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
+            switch (i) {
+            case 0: pass.renderTargetWidth = 1919; break;
+            case 1: pass.renderTargetHeight = 1079; break;
+            case 2: pass.renderTargetArrayLength = 2; break;
+            case 3: pass.colorAttachments[7].texture = color.texture; expectedColors = 8; break;
+            case 4: pass.colorAttachments[7].resolveTexture = color.texture; break;
+            case 5: color.resolveTexture = color.texture; break;
+            case 6: color.storeActionOptions = MTLStoreActionOptionCustomSamplePositions; break;
+            case 7: color.level = 1; break;
+            case 8: pass.depthAttachment.texture = color.texture; break;
+            case 9: pass.stencilAttachment.texture = color.texture; break;
+            case 10: {
+                MTLSamplePosition samples[] = {{0.25f,0.25f}, {0.75f,0.25f},
+                                               {0.25f,0.75f}, {0.75f,0.75f}};
+                [pass setSamplePositions:samples count:4];
+                break;
+            }
+            case 11: {
+                // The object itself rules out a target even with a null handle.
+                RedNaviM2VBuffer *buffer = [RedNaviM2VBuffer new];
+                buffer.device = queue.device;
+                pass.visibilityResultBuffer = (id)buffer;
+                break;
+            }
+            }
+            CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted]);
+            CHECK(nativeRequests == requests && snapshots == copies);
+            expectedColors = 1;
+        }
+    }
+}
+
+// This times the real Metal descriptor and encoder, stopping at the ABI
+// stubs above. Include command allocation, but no commit, queue or GPU.
+static void measurePasses(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *pass,
+                          const char *label, unsigned passes) {
+    const unsigned iterations = 32768 / passes;
+    uint64_t start = 0;
+    for (unsigned i = 0; i < iterations + 64; ++i) {
+        if (i == 64) start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        @autoreleasepool {
+            TestCommand *cb = [TestCommand new];
+            cb.queue = queue;
+            for (unsigned j = 0; j < passes; ++j) {
+                chosen = NULL;
+                id<MTLRenderCommandEncoder> enc =
+                    [(id<MTLCommandBuffer>)cb renderCommandEncoderWithDescriptor:pass];
+                CHECK(enc && chosen == original);
+                [enc endEncoding];
+            }
+            CHECK(!cb.error);
+        }
+    }
+    const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+    printf("pass=%s passes_per_command=%u samples=%u ns_per_pass=%.2f\n",
+           label, passes, passes * iterations, (double)elapsed / (passes * iterations));
+}
+
+int main(int argc, char **argv) {
     @autoreleasepool {
         alarm(15);
         IOSurfaceRef s=IOSurfaceCreate((__bridge CFDictionaryRef)@{
@@ -183,6 +256,23 @@ int main(void) {
         pass.colorAttachments[0].texture=(id)tex;
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;
         pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        if (argc == 2 && !strcmp(argv[1], "--bench")) {
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            measurePasses(queue, pass, "no-pool", 16);
+            RNM2VEnableTargets(queue.device);
+            measurePasses(queue, pass, "load", 1);
+            measurePasses(queue, pass, "load", 16);
+            tex.width = 1919;
+            measurePasses(queue, pass, "wrong-size", 16);
+            tex.width = 1920;
+            busy = YES;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            measurePasses(queue, pass, "clear-busy", 1);
+            CHECK(nativeRequests == 32768 + 64 && !acquired && !published && !snapshots);
+            CFRelease(s);
+            return 0;
+        }
+        CHECK(argc == 1);
         RNM2VOutputContract full={YES,YES,YES}, none={NO,NO,NO};
         CHECK([encode(queue,pass,full,NO,NO) commitAndWaitUntilSubmitted]); // ordinary client
         RNM2VEnableTargets(queue.device);
@@ -245,6 +335,7 @@ int main(void) {
         CHECK([normal commitAndWaitUntilSubmitted] && IOSurfaceGetSeed(s)!=before && localRequests==3);
         CHECK(!nativeRequests);
         RNM2VEnableTargets(queue.device);
+        checkExclusions(queue,pass);
         pass.colorAttachments[0].loadAction=MTLLoadActionLoad;
         busy=YES;
         CHECK([standard(queue,pass,NO,NO) commitAndWaitUntilSubmitted]);

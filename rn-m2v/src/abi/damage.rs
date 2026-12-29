@@ -48,8 +48,8 @@ impl Rect {
         };
         (place, [self.width(), self.height(), 1], layout)
     }
-    pub fn bytes(self) -> u64 {
-        u64::from(self.width()) * u64::from(self.height()) * 4
+    fn area(self) -> u64 {
+        u64::from(self.width()) * u64::from(self.height())
     }
     fn union(self, b: Self) -> Self {
         Self {
@@ -65,13 +65,20 @@ impl Rect {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Unknown,
+    OverBudget,
+}
+
 #[derive(Default)]
 pub(super) struct Damage {
     size: Option<(u32, u32)>,
     scissor: Option<Rect>,
+    recorded: bool,
     regions: [Rect; MAX_REGIONS],
     count: usize,
-    unknown: bool,
+    stopped: Option<Stop>,
 }
 
 impl Damage {
@@ -86,46 +93,54 @@ impl Damage {
         }
         self.size = Some((width, height));
         self.scissor = None;
+        self.recorded = false;
     }
     pub fn reject(&mut self) {
-        self.unknown = true;
+        self.stopped = Some(Stop::Unknown);
     }
     pub fn scissor(&mut self, x: u64, y: u64, w: u64, h: u64) {
+        if self.stopped.is_some() {
+            return;
+        }
         if let Some((width, height)) = self.size {
             self.scissor = Rect::clip(x, y, w, h, width, height);
+            self.recorded = false;
             if self.scissor.is_none() {
                 self.reject();
             }
         }
     }
     pub fn draw(&mut self) {
-        if self.unknown {
+        // Further draws under this scissor cannot grow the dirty area.
+        if self.stopped.is_some() || self.recorded {
             return;
         }
         let Some(mut rect) = self.scissor else {
             self.reject();
             return;
         };
-        // Merge touching draws. A larger box can bridge two prior regions.
-        let mut i = 0;
-        while i < self.count {
-            let old = self.regions[i];
-            if old.touches(rect) {
-                rect = old.union(rect);
-                if rect == old {
-                    return;
+        self.recorded = true;
+        loop {
+            // A larger box can bridge two prior regions. Rescan after
+            // every merge, including the one made to free a slot.
+            let Some(i) = self.regions().iter().position(|old| old.touches(rect)) else {
+                if self.count < MAX_REGIONS {
+                    break;
                 }
-                self.count -= 1;
-                self.regions[i] = self.regions[self.count];
-                i = 0;
-            } else {
-                i += 1;
+                let Some(merged) = self.coalesce(rect) else {
+                    self.stopped = Some(Stop::OverBudget);
+                    return;
+                };
+                rect = merged;
+                continue;
+            };
+            let old = self.regions[i];
+            rect = old.union(rect);
+            if rect == old {
+                return;
             }
-        }
-        // Never lose a draw on overflow. Revert to the old bounding box.
-        if self.count == MAX_REGIONS {
-            rect = self.regions.iter().copied().fold(rect, Rect::union);
-            self.count = 0;
+            self.count -= 1;
+            self.regions[i] = self.regions[self.count];
         }
         self.regions[self.count] = rect;
         self.count += 1;
@@ -135,26 +150,74 @@ impl Damage {
         &self.regions[..self.count]
     }
 
+    // A fifth disjoint draw used to collapse everything into one box.
+    // Preserve that single copy if it fits. Otherwise merge the pair
+    // adding the fewest pixels, including pairs among the older draws.
+    fn coalesce(&mut self, mut incoming: Rect) -> Option<Rect> {
+        let limit = self.pixel_budget();
+        let bounds = self.regions.iter().copied().fold(incoming, Rect::union);
+        if bounds.area() <= limit {
+            self.count = 0;
+            return Some(bounds);
+        }
+        // The five boxes are disjoint, and later draws can only expand
+        // their coverage. Stop tracking once even this lower bound is dense.
+        if self.covered_pixels() + incoming.area() > limit {
+            return None;
+        }
+        let mut best = (u64::MAX, 0, 0);
+        for (i, &a) in self.regions.iter().enumerate() {
+            for j in i + 1..=MAX_REGIONS {
+                let b = self.regions.get(j).copied().unwrap_or(incoming);
+                // Only disjoint boxes reach here. Their areas fit in the union.
+                let extra = a.union(b).area() - a.area() - b.area();
+                if extra < best.0 {
+                    best = (extra, i, j);
+                }
+            }
+        }
+        let (_, i, j) = best;
+        if j < MAX_REGIONS {
+            std::mem::swap(&mut self.regions[j], &mut incoming);
+        }
+        let merged = self.regions[i].union(incoming);
+        self.count -= 1;
+        self.regions[i] = self.regions[self.count];
+        Some(merged)
+    }
+
+    fn pixel_budget(&self) -> u64 {
+        self.size
+            .map_or(0, |(w, h)| u64::from(w) * u64::from(h) / 4)
+    }
+
+    fn covered_pixels(&self) -> u64 {
+        self.regions().iter().map(|r| r.area()).sum()
+    }
+
+    pub(super) fn bounds_known(&self) -> bool {
+        self.stopped != Some(Stop::Unknown) && self.count != 0
+    }
+
     // Finalize once at submit. Keep one copy when the original bounding
     // box fits. Otherwise charge every region against the same 25% limit.
     pub fn plan(&mut self) -> u64 {
-        let Some((w, h)) = self.size else { return 0 };
-        if self.unknown || self.count == 0 {
+        if self.stopped.is_some() || self.count == 0 {
             return 0;
         }
-        let limit = u64::from(w) * u64::from(h);
+        let limit = self.pixel_budget();
         let bounds = self.regions()[1..]
             .iter()
             .copied()
             .fold(self.regions[0], Rect::union);
-        if bounds.bytes() <= limit {
+        if bounds.area() <= limit {
             self.regions[0] = bounds;
             self.count = 1;
-            return bounds.bytes();
+            return bounds.area() * 4;
         }
-        let bytes: u64 = self.regions().iter().map(|r| r.bytes()).sum();
-        if bytes <= limit {
-            bytes
+        let pixels = self.covered_pixels();
+        if pixels <= limit {
+            pixels * 4
         } else {
             0
         }
@@ -194,6 +257,53 @@ fn valid_layout(w: u32, h: u32, offset: u64, pitch: u64, len: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CPU only. Compare the same ignored test across revisions with an
+    // optimized test profile. Export bytes are requested bytes, not traffic.
+    #[test]
+    #[ignore = "isolated CPU timing"]
+    fn measure_damage() {
+        use std::{hint::black_box, time::Instant};
+
+        let corners = [(0, 0), (1888, 0), (0, 1048), (1888, 1048), (48, 0)];
+        for (name, points, draws) in [
+            ("one", &corners[..1], 1),
+            ("four", &corners[..4], 1),
+            ("five", &corners[..5], 1),
+            ("repeated", &corners[..4], 64),
+        ] {
+            let frame = || {
+                let mut damage = Damage::default();
+                damage.begin(1920, 1080, 1, 1);
+                for &(x, y) in black_box(points) {
+                    damage.scissor(x, y, 32, 32);
+                    for _ in 0..black_box(draws) {
+                        damage.draw();
+                    }
+                }
+                let bytes = damage.plan();
+                black_box(damage.regions());
+                if bytes == 0 {
+                    1920 * 1080 * 4
+                } else {
+                    bytes
+                }
+            };
+            let mut ns = [0; 9];
+            let count = if draws == 1 { 100_000 } else { 10_000 };
+            for sample in &mut ns {
+                let start = Instant::now();
+                for _ in 0..count {
+                    black_box(frame());
+                }
+                *sample = start.elapsed().as_nanos();
+            }
+            ns.sort_unstable();
+            let median = ns[ns.len() / 2] as f64 / count as f64;
+            eprintln!("{name}: {median:.1} ns/frame, {} bytes requested", frame());
+        }
+    }
+
     #[test]
     fn only_small_proven_draw_union_can_patch() {
         let mut p = Damage::default();
@@ -266,6 +376,118 @@ mod tests {
             p.draw();
         }
         assert_eq!(p.plan(), 0);
+    }
+
+    #[test]
+    fn fifth_draw_can_merge_two_earlier_draws_or_the_incoming_one() {
+        let mut points = [(0, 0), (1888, 0), (0, 1048), (1888, 1048), (48, 0)];
+        for _ in 0..points.len() {
+            let mut p = Damage::default();
+            p.begin(1920, 1080, 1, 1);
+            for (x, y) in points {
+                p.scissor(x, y, 32, 32);
+                p.draw();
+                p.draw();
+            }
+            let bytes = (80 + 3 * 32) * 32 * 4;
+            assert_eq!(p.plan(), bytes);
+            assert_eq!(p.regions().len(), MAX_REGIONS);
+            assert_eq!(p.plan(), bytes); // Preflight retry.
+            points.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn a_pair_merged_on_overflow_can_bridge_another_region() {
+        let mut p = Damage::default();
+        p.begin(128, 128, 1, 1);
+        for (x, y, w, h) in [
+            (0, 0, 1, 1),
+            (4, 0, 1, 1),
+            (2, 0, 1, 10),
+            (126, 126, 2, 2),
+            (127, 80, 1, 1),
+        ] {
+            p.scissor(x, y, w, h);
+            p.draw();
+        }
+        assert_eq!(p.plan(), (5 * 10 + 4 + 1) * 4);
+        assert_eq!(p.regions().len(), 3);
+        p.reject();
+        assert_eq!(p.plan(), 0);
+    }
+
+    #[test]
+    fn large_pixel_counts_are_checked_before_converting_to_bytes() {
+        let mut p = Damage::default();
+        p.begin(u32::MAX, u32::MAX, 1, 1);
+        let side = u64::from(u32::MAX);
+        for (x, y) in [
+            (0, 0),
+            (side - 4, 0),
+            (0, side - 4),
+            (side - 4, side - 4),
+            (8, 0),
+        ] {
+            p.scissor(x, y, 4, 4);
+            p.draw();
+        }
+        assert_eq!(p.plan(), (12 + 3 * 4) * 4 * 4);
+        p.scissor(0, 0, side, side);
+        p.draw();
+        assert_eq!(p.plan(), 0);
+    }
+
+    #[test]
+    fn scattered_patches_match_full_copy_across_passes_and_clipped_edges() {
+        const W: usize = 83;
+        const H: usize = 63;
+        const PITCH: usize = 88;
+        let mut state = 0x6555_7131u32;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % n
+        };
+        let mut patched = 0;
+        for frame in 0..1024 {
+            let mut p = Damage::default();
+            let mut host = [0x31313131u32; PITCH * H];
+            let mut full = host;
+            for draw in 0..5 + next(12) {
+                if draw % 5 == 0 {
+                    p.begin(W as u32, H as u32, 1, 1);
+                }
+                let (x, y, w, h) = (next(W), next(H), 1 + next(8), 1 + next(8));
+                p.scissor(x as u64, y as u64, w as u64, h as u64);
+                p.draw();
+                p.draw();
+                for row in y..(y + h).min(H) {
+                    full[row * PITCH + x..row * PITCH + (x + w).min(W)].fill(draw as u32);
+                }
+            }
+            let bytes = p.plan();
+            if bytes == 0 {
+                continue; // Full synchronization.
+            }
+            patched += 1;
+            assert!(bytes <= (W * H) as u64 && p.regions().len() <= MAX_REGIONS);
+            let mut copied = 0;
+            for (i, &r) in p.regions().iter().enumerate() {
+                assert!(r.right <= W as u32 && r.bottom <= H as u32);
+                assert!(!p.regions()[..i].iter().any(|old| old.touches(r)));
+                let (from, size, layout) = r.transfer((PITCH * 4) as u64);
+                let width = size[0] as usize;
+                for row in 0..size[1] as usize {
+                    let src = (from.origin[1] as usize + row) * PITCH + from.origin[0] as usize;
+                    let dst = (layout.offset as usize + row * layout.bytes_per_row as usize) / 4;
+                    host[dst..dst + width].copy_from_slice(&full[src..src + width]);
+                    copied += width * 4;
+                }
+            }
+            assert_eq!(copied as u64, bytes);
+            assert!(host == full, "frame {frame}");
+        }
+        assert!(patched > 0 && patched < 1024);
     }
 
     #[test]

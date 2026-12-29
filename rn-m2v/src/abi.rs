@@ -133,6 +133,7 @@ pub struct BufferHandle {
 
 pub struct LibraryHandle {
     library: Library,
+    functions: pipeline::FunctionCache,
 }
 
 pub struct ComputeHandle {

@@ -1,7 +1,7 @@
 //! Argument offsets come from the translator's public ABI for both descriptor and AIR layouts.
 use super::*;
 use metal2vulkan::bind::{
-    ArgumentBufferLayout as Layout, ArgumentDescriptor, ArgumentMember, ArgumentType as Kind,
+    ArgumentBufferLayout, ArgumentDescriptor, ArgumentMember, ArgumentType as Kind,
 };
 use std::ptr::null_mut;
 
@@ -13,12 +13,93 @@ pub struct Arg {
     alignment: u32,
 }
 
+// The C handle is opaque. Classify the immutable layout once, without an
+// allocation proportional to the largest argument ID or array length.
+pub struct Layout {
+    raw: ArgumentBufferLayout,
+    lookup: Lookup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    Dense(u32),
+    Ordered,
+    Array,
+    Scan,
+}
+
+impl Lookup {
+    fn for_members(members: &[ArgumentMember]) -> Self {
+        let Some(first) = members.first() else {
+            return Self::Scan;
+        };
+        let mut end = u64::from(first.id);
+        let mut dense = true;
+        for m in members {
+            let start = u64::from(m.id);
+            if start < end {
+                // A later struct can have holes where an earlier member wins.
+                return Self::Scan;
+            }
+            let width = u64::from(m.count) * u64::from(m.ids_per_element.max(1));
+            dense &= start == end && width == 1 && m.ty != Kind::Struct;
+            end = start + width; // One u32 plus the product of two u32s fits.
+        }
+        if dense {
+            Self::Dense(first.id)
+        } else if members.len() == 1 && first.ids_per_element <= 1 && first.ty != Kind::Struct {
+            Self::Array
+        } else if members.len() >= 64 {
+            // Partitioning a short list costs more than a reverse scan.
+            Self::Ordered
+        } else {
+            Self::Scan
+        }
+    }
+}
+
+impl Layout {
+    fn boxed(raw: ArgumentBufferLayout) -> *mut Self {
+        let lookup = Lookup::for_members(&raw.members);
+        Box::into_raw(Box::new(Self { raw, lookup }))
+    }
+
+    fn place(&self, i: u64) -> Option<(&ArgumentMember, u64)> {
+        let members = &self.raw.members;
+        match self.lookup {
+            Lookup::Dense(base) => {
+                let index = usize::try_from(i.checked_sub(u64::from(base))?).ok()?;
+                let m = members.get(index)?;
+                Some((m, m.offset))
+            }
+            Lookup::Ordered => {
+                let end = members.partition_point(|m| u64::from(m.id) <= i);
+                // Only this member can contain i. Still check array bounds,
+                // struct fields and byte arithmetic in the regular resolver.
+                place(&members[end.checked_sub(1)?..end], i)
+            }
+            Lookup::Array => {
+                let m = members.first()?;
+                let element = i.checked_sub(u64::from(m.id))?;
+                if element >= u64::from(m.count) {
+                    return None;
+                }
+                Some((m, m.offset.checked_add(m.stride.checked_mul(element)?)?))
+            }
+            Lookup::Scan => place(members, i),
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_layout_desc(args: *const Arg, n: usize) -> *mut Layout {
     if args.is_null() || n == 0 || n > isize::MAX as usize / std::mem::size_of::<Arg>() {
         return null_mut();
     }
     let mut desc = Vec::new();
+    if desc.try_reserve_exact(n).is_err() {
+        return null_mut();
+    }
     for a in std::slice::from_raw_parts(args, n) {
         let Ok(ty) = DataType::try_from(a.ty) else {
             return null_mut();
@@ -28,7 +109,7 @@ pub unsafe extern "C" fn rn_m2v_layout_desc(args: *const Arg, n: usize) -> *mut 
         d.constant_block_alignment = a.alignment;
         desc.push(d);
     }
-    Layout::from_descriptors(&desc).map_or(null_mut(), |v| Box::into_raw(Box::new(v)))
+    ArgumentBufferLayout::from_descriptors(&desc).map_or(null_mut(), Layout::boxed)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_layout_function(f: *const Function, i: u64) -> *mut Layout {
@@ -42,15 +123,15 @@ pub unsafe extern "C" fn rn_m2v_layout_function(f: *const Function, i: u64) -> *
             )
             .ok()
     })();
-    result.map_or(null_mut(), |v| Box::into_raw(Box::new(v)))
+    result.map_or(null_mut(), Layout::boxed)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_layout_length(l: *const Layout) -> u64 {
-    l.as_ref().map_or(0, |v| v.encoded_length)
+    l.as_ref().map_or(0, |v| v.raw.encoded_length)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_layout_alignment(l: *const Layout) -> u64 {
-    l.as_ref().map_or(0, |v| v.alignment)
+    l.as_ref().map_or(0, |v| v.raw.alignment)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_layout_free(l: *mut Layout) {
@@ -59,9 +140,9 @@ pub unsafe extern "C" fn rn_m2v_layout_free(l: *mut Layout) {
     }
 }
 
-fn place(l: &Layout, i: u64) -> Option<(&ArgumentMember, u64)> {
+fn place(members: &[ArgumentMember], i: u64) -> Option<(&ArgumentMember, u64)> {
     // Metal resolves overlapping IDs to the last descriptor.
-    for m in l.members.iter().rev() {
+    for m in members.iter().rev() {
         let Some(rel) = i.checked_sub(u64::from(m.id)) else {
             continue;
         };
@@ -72,7 +153,7 @@ fn place(l: &Layout, i: u64) -> Option<(&ArgumentMember, u64)> {
         }
         let offset = m.offset.checked_add(m.stride.checked_mul(element)?)?;
         if m.ty == Kind::Struct {
-            let Some((field, delta)) = place(m.layout.as_deref()?, rel % span) else {
+            let Some((field, delta)) = place(&m.layout.as_deref()?.members, rel % span) else {
                 continue;
             };
             return Some((field, offset.checked_add(delta)?));
@@ -83,7 +164,7 @@ fn place(l: &Layout, i: u64) -> Option<(&ArgumentMember, u64)> {
 }
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_layout_child(l: *const Layout, i: u64) -> *mut Layout {
-    let Some((m, _)) = l.as_ref().and_then(|l| place(l, i)) else {
+    let Some((m, _)) = l.as_ref().and_then(|l| l.place(i)) else {
         return null_mut();
     };
     if m.ty != Kind::Buffer {
@@ -91,14 +172,19 @@ pub unsafe extern "C" fn rn_m2v_layout_child(l: *const Layout, i: u64) -> *mut L
     }
     m.layout
         .as_deref()
-        .map_or(null_mut(), |l| Box::into_raw(Box::new(l.clone())))
+        .cloned()
+        .map_or(null_mut(), Layout::boxed)
 }
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_layout_offset(l: *const Layout, i: u64, kind: u32) -> u64 {
     let Some(l) = l.as_ref() else { return u64::MAX };
-    let Some((m, off)) = place(l, i) else {
+    let Some((m, off)) = l.place(i) else {
         return u64::MAX;
     };
+    checked_offset(&l.raw, m, off, kind)
+}
+
+fn checked_offset(l: &ArgumentBufferLayout, m: &ArgumentMember, off: u64, kind: u32) -> u64 {
     let ty = match m.ty {
         Kind::Constant => 0,
         Kind::Buffer => 1,
@@ -121,6 +207,182 @@ pub unsafe extern "C" fn rn_m2v_layout_offset(l: *const Layout, i: u64, kind: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The pre-index implementation, including the C call boundary and all
+    // offset/type validation. Keep it as the oracle for each lookup strategy.
+    unsafe extern "C" fn scan_offset(l: *const ArgumentBufferLayout, i: u64, kind: u32) -> u64 {
+        let Some(l) = l.as_ref() else { return u64::MAX };
+        let Some((m, off)) = place(&l.members, i) else {
+            return u64::MAX;
+        };
+        checked_offset(l, m, off, kind)
+    }
+
+    fn layout(raw: ArgumentBufferLayout) -> Box<Layout> {
+        unsafe { Box::from_raw(Layout::boxed(raw)) }
+    }
+
+    fn textures(n: u32, first: u32, step: u32, count: u32) -> ArgumentBufferLayout {
+        let descriptors: Vec<_> = (0..n)
+            .map(|i| {
+                let mut d = ArgumentDescriptor::new(DataType::Texture, first + i * step);
+                d.array_length = count;
+                d
+            })
+            .collect();
+        ArgumentBufferLayout::from_descriptors(&descriptors).unwrap()
+    }
+
+    fn compare(l: &Layout, ids: impl Iterator<Item = u64>) {
+        for i in ids {
+            let scan = place(&l.raw.members, i);
+            let found = l.place(i);
+            assert_eq!(
+                scan.map(|(m, o)| (std::ptr::from_ref(m), o)),
+                found.map(|(m, o)| (std::ptr::from_ref(m), o)),
+                "slot {i}"
+            );
+            for kind in 0..=6 {
+                unsafe {
+                    assert_eq!(
+                        rn_m2v_layout_offset(l, i, kind),
+                        scan_offset(&l.raw, i, kind),
+                        "slot {i}, kind {kind}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_matches_scan_for_sparse_dense_overlapping_and_wide_ids() {
+        for (raw, strategy) in [
+            (textures(32, 5, 1, 1), Lookup::Dense(5)),
+            (textures(64, 7, 5, 3), Lookup::Ordered),
+            (textures(12, 4, 2, 5), Lookup::Scan),
+            (textures(4, 1, 0, 1), Lookup::Scan),
+            (textures(2, u32::MAX - 1, 1, 1), Lookup::Dense(u32::MAX - 1)),
+            (textures(1, u32::MAX, 0, u32::MAX), Lookup::Array),
+        ] {
+            let l = layout(raw);
+            assert_eq!(l.lookup, strategy);
+            let max = u64::from(u32::MAX);
+            compare(
+                &l,
+                (0..340)
+                    .chain(max - 3..=max + 3)
+                    .chain([2 * max - 1, 2 * max, u64::MAX]),
+            );
+        }
+        let mut raw = textures(16, 0, 1, 1);
+        raw.members.reverse();
+        let l = layout(raw);
+        assert_eq!(l.lookup, Lookup::Scan);
+        compare(&l, 0..20);
+    }
+
+    #[test]
+    fn nested_array_holes_fall_through_and_child_outlives_parent() {
+        let mut raw = textures(2, 1, 2, 1);
+        let mut fields = textures(2, 0, 2, 1);
+        fields.members[0].ty = Kind::Buffer;
+        fields.members[0].layout = Some(Arc::new(textures(4, 7, 1, 1)));
+        let array = &mut raw.members[1];
+        array.ty = Kind::Struct;
+        array.count = 2;
+        array.ids_per_element = 3;
+        array.stride = fields.encoded_length;
+        array.layout = Some(Arc::new(fields));
+        raw.encoded_length = 40;
+        let mut ordered = raw.clone();
+        ordered.members.extend(textures(62, 10, 1, 1).members);
+        let l = layout(ordered);
+        assert_eq!(l.lookup, Lookup::Ordered);
+        compare(&l, 0..12);
+        raw.members[0].id = 4; // Falls in the first struct's gap.
+        let l = layout(raw);
+        assert_eq!(l.lookup, Lookup::Scan);
+        compare(&l, 0..12);
+        unsafe {
+            assert_eq!(rn_m2v_layout_offset(&*l, 4, 2), 0);
+            assert_eq!(rn_m2v_layout_offset(&*l, 8, 2), 32);
+            assert!(rn_m2v_layout_child(&*l, 4).is_null());
+            let child = rn_m2v_layout_child(&*l, 6);
+            drop(l);
+            assert_eq!(rn_m2v_layout_offset(child, 10, 2), 24);
+            rn_m2v_layout_free(child);
+        }
+    }
+
+    #[test]
+    fn lookup_still_rejects_invalid_offsets_and_sizes() {
+        let mut raw = textures(3, 0, 1, 1);
+        raw.members[0].size = 4;
+        raw.members[1].offset = u64::MAX;
+        raw.members[2].offset = raw.encoded_length;
+        let l = layout(raw);
+        for i in 0..3 {
+            assert_eq!(unsafe { rn_m2v_layout_offset(&*l, i, 2) }, u64::MAX);
+        }
+        let mut raw = textures(2, 0, 4, 3);
+        raw.members[1].stride = u64::MAX;
+        compare(&layout(raw), 0..9);
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark, run in release mode with --ignored --nocapture"]
+    fn bench_argument_offsets() {
+        use std::{hint::black_box, time::Instant};
+        fn time(ids: &[u64], lookup: impl Fn(u64) -> u64) -> f64 {
+            let rounds = 131072 / ids.len();
+            let start = Instant::now();
+            for _ in 0..rounds {
+                for &i in ids {
+                    black_box(lookup(black_box(i)));
+                }
+            }
+            start.elapsed().as_secs_f64() * 1e9 / (rounds * ids.len()) as f64
+        }
+        for (n, step, count) in [
+            (1, 1, 1),
+            (4, 1, 1),
+            (16, 1, 1),
+            (64, 1, 1),
+            (256, 1, 1),
+            (1, 1, 64),
+            (4, 5, 3),
+            (8, 5, 3),
+            (16, 5, 3),
+            (32, 5, 3),
+            (64, 5, 3),
+            (64, 2, 3),
+        ] {
+            let l = layout(textures(n, 0, step, count));
+            let ids: Vec<_> = (0..n)
+                .flat_map(|m| (0..count).map(move |j| u64::from(m * step + j)))
+                .collect();
+            compare(&l, ids.iter().copied());
+            type Offset<T> = unsafe extern "C" fn(*const T, u64, u32) -> u64;
+            let before = black_box(scan_offset as Offset<ArgumentBufferLayout>);
+            let after = black_box(rn_m2v_layout_offset as Offset<Layout>);
+            let mut samples = [[0.0; 9]; 2];
+            for r in 0..9 {
+                for s in [r % 2, 1 - r % 2] {
+                    samples[s][r] = if s == 0 {
+                        time(&ids, |i| unsafe { before(&l.raw, i, 2) })
+                    } else {
+                        time(&ids, |i| unsafe { after(&*l, i, 2) })
+                    };
+                }
+            }
+            for sample in &mut samples {
+                sample.sort_by(f64::total_cmp);
+            }
+            eprintln!("members={n} step={step} count={count} {:?} scan={:.2} indexed={:.2} ns/offset (median of 9)",
+                      l.lookup, samples[0][4], samples[1][4]);
+        }
+    }
+
     #[test]
     fn later_argument_overrides_an_array_element() {
         let args = [
