@@ -99,7 +99,7 @@ fn make_target(
     Ok((
         BufferHandle {
             buffer,
-            _block: block,
+            _block: block.into(),
         },
         tex,
     ))

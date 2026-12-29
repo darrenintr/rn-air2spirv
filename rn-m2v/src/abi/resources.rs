@@ -55,6 +55,89 @@ fn publish_retry<T>(
     current.clone()
 }
 
+// RADV can report a rejected host import as INVALID_EXTERNAL_HANDLE at
+// vkAllocateMemory. Reclaim only idle mappings and retry at most once. Do
+// not retry a failed pointer query, unsupported layout or device loss.
+fn retry_pressure<T>(
+    mut attempt: impl FnMut() -> Result<T, metal2vulkan_runtime::Error>,
+    reclaim: impl FnOnce() -> bool,
+) -> Result<T, metal2vulkan_runtime::Error> {
+    use ash::vk::Result as Vk;
+    use metal2vulkan_runtime::Error;
+    match attempt() {
+        failed @ Err(Error::Vulkan {
+            call: "vkAllocateMemory",
+            result:
+                Vk::ERROR_INVALID_EXTERNAL_HANDLE
+                | Vk::ERROR_OUT_OF_DEVICE_MEMORY
+                | Vk::ERROR_OUT_OF_HOST_MEMORY,
+        }) => {
+            if reclaim() {
+                attempt()
+            } else {
+                failed
+            }
+        }
+        other => other,
+    }
+}
+
+impl DeviceHandle {
+    fn reclaim_imports(&self) -> bool {
+        let mut retired = Vec::new();
+        {
+            let mut cache = self.host_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for i in (0..cache.recent.len()).rev() {
+                let entry = &cache.recent[i];
+                let shared = &entry.shared;
+                if Arc::strong_count(shared) != 1
+                    || std::iter::once(&shared.first)
+                        .chain(shared.chroma.as_deref())
+                        .filter_map(|p| p.mirror.as_ref())
+                        .any(|m| m.reclaimable_bytes().is_none())
+                {
+                    continue;
+                }
+                let old = cache.recent.remove(i).unwrap();
+                cache.recent_bytes -= old.key.len;
+                if cache
+                    .live
+                    .get(&old.key)
+                    .is_some_and(|w| w.as_ptr() == Arc::as_ptr(&old.shared))
+                {
+                    cache.live.remove(&old.key);
+                }
+                retired.push(old);
+            }
+        }
+        // Releasing an imported block can run an external release callback.
+        // Keep it outside the cache lock. The runtime controls GPU retirement.
+        !retired.is_empty()
+    }
+
+    unsafe fn import_pages(
+        &self,
+        pointer: NonNull<u8>,
+        len: u64,
+        guard: Release,
+    ) -> Result<Block, metal2vulkan_runtime::Error> {
+        // Each failed import drops its closure. Retain the original context
+        // across both attempts, then leave exactly one release with the GPU.
+        let guard = Arc::new(guard);
+        retry_pressure(
+            || {
+                let held = Arc::clone(&guard);
+                unsafe {
+                    self.device
+                        .import_host_memory(pointer, len, Some(Box::new(move || drop(held))))
+                }
+                .map(|(block, _)| block)
+            },
+            || self.reclaim_imports(),
+        )
+    }
+}
+
 impl HostImportCache {
     // Both a new import and an idle cached fallback can make room for a
     // validated pair. Mirror::make still charges the actual rounded sizes.
@@ -220,13 +303,14 @@ pub unsafe extern "C" fn rn_m2v_buffer_new_with_storage(
         MemoryClass::Shared
     };
     let result: Result<BufferHandle, String> = (|| {
-        let block = device
-            .device
-            .take_block(class, len.max(256))
-            .map_err(|e| format!("block: {e}"))?;
+        let (block, offset) = retry_pressure(
+            || device.buffer_place(class, len),
+            || class == MemoryClass::Shared && device.reclaim_imports(),
+        )
+        .map_err(|e| format!("block: {e}"))?;
         let buffer = device
             .device
-            .new_buffer(block.id, 0, len, Some(0))
+            .new_buffer(block.id, offset, len, Some(0))
             .map_err(|e| format!("buffer: {e}"))?;
         Ok(BufferHandle {
             buffer,
@@ -412,19 +496,15 @@ pub unsafe extern "C" fn rn_m2v_buffer_from_host_owned(
         return fail(err, errlen, "host pointer is null");
     };
     let result: Result<BufferHandle, String> = (|| {
-        let (block, _) = unsafe {
-            device
-                .device
-                .import_host_memory(pointer, len, Some(Box::new(move || drop(guard))))
-        }
-        .map_err(|e| format!("import: {e}"))?;
+        let block = unsafe { device.import_pages(pointer, len, guard) }
+            .map_err(|e| format!("import: {e}"))?;
         let buffer = device
             .device
             .new_buffer(block.id, 0, len, None)
             .map_err(|e| format!("import buffer: {e}"))?;
         Ok(BufferHandle {
             buffer,
-            _block: block,
+            _block: block.into(),
         })
     })();
     match result {
@@ -629,12 +709,8 @@ pub unsafe extern "C" fn rn_m2v_texture_import(
         return fail(err, errlen, "host pointer is null");
     };
     let result: Result<TextureHandle, String> = (|| {
-        let (block, _) = unsafe {
-            device
-                .device
-                .import_host_memory(pointer, len, Some(Box::new(move || drop(guard))))
-        }
-        .map_err(|e| format!("import: {e}"))?;
+        let block = unsafe { device.import_pages(pointer, len, guard) }
+            .map_err(|e| format!("import: {e}"))?;
         let buffer = device
             .device
             .new_buffer(block.id, 0, len, None)
@@ -1334,12 +1410,8 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
             winner
         } else {
             let surface_ctx = guard.ctx;
-            let (block, _) = unsafe {
-                device
-                    .device
-                    .import_host_memory(pointer, len, Some(Box::new(move || drop(guard))))
-            }
-            .map_err(|e| format!("import: {e}"))?;
+            let block = unsafe { device.import_pages(pointer, len, guard) }
+                .map_err(|e| format!("import: {e}"))?;
             let pair = x420.map(|(ranges, read)| {
                 ImportedPlane::pair(&device.device, key, &block, ranges, read, limit)
             });
@@ -1383,8 +1455,16 @@ pub unsafe extern "C" fn rn_m2v_texture_import_planes(
                 sole_owner,
             });
             if surface_id != 0 {
+                // A failed bind must not pin the IOSurface or its wired pages
+                // in the LRU. Bind before publication, outside the cache lock.
+                let image = bind(Arc::clone(&shared))?;
                 let mut cache = device.host_cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.publish(key, &shared, SharedHostImport::is_sole_owner)
+                let winner = cache.publish(key, &shared, SharedHostImport::is_sole_owner);
+                drop(cache);
+                if Arc::ptr_eq(&winner, &shared) {
+                    return Ok(image);
+                }
+                winner
             } else {
                 shared
             }
@@ -1664,7 +1744,7 @@ pub unsafe extern "C" fn rn_m2v_heap_buffer(
         .map_or(std::ptr::null_mut(), |buffer| {
             Box::into_raw(Box::new(BufferHandle {
                 buffer,
-                _block: h.storage.clone(),
+                _block: h.storage.clone().into(),
             }))
         })
 }
@@ -1844,6 +1924,190 @@ mod cache_tests {
         check_lru(&cache, &(9..=40).collect::<Vec<_>>());
         assert!(cache.live.contains_key(&key(1, 64)));
         assert!(!cache.live.contains_key(&key(8, 1)));
+    }
+
+    #[test]
+    #[ignore = "run via tools/test-host-pressure.sh with an explicit CPU ICD"]
+    fn pressure_reclaims_only_idle_imports() {
+        use std::ffi::CString;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[repr(align(65536))]
+        struct Page([u8; 65536]);
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn release(p: *mut c_void) {
+            unsafe { drop(Box::from_raw(p.cast::<Page>())) };
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+        let path = std::env::var("RN_PRESSURE_LVP").unwrap();
+        assert!(path.ends_with("/libvulkan_lvp.dylib"));
+        let icd = CString::new(path).unwrap();
+        let loader = CString::new(std::env::var("RN_PRESSURE_LOADER").unwrap()).unwrap();
+        let mut ptr = std::ptr::null_mut();
+        let mut error = [0; 512];
+        unsafe {
+            assert_eq!(
+                rn_m2v_open(
+                    loader.as_ptr(),
+                    icd.as_ptr(),
+                    std::ptr::null(),
+                    &mut ptr,
+                    error.as_mut_ptr(),
+                    error.len()
+                ),
+                0
+            );
+            let device = &*ptr;
+            let desc = RnTextureDesc {
+                texture_type: 2,
+                pixel_format: 80,
+                width: 128,
+                height: 128,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: 1,
+                array_length: 1,
+                usage: 5,
+                swizzle_r: 0,
+                swizzle_g: 0,
+                swizzle_b: 0,
+                swizzle_a: 0,
+                swizzle_set: 0,
+                storage_mode: 0,
+            };
+            let mut import = |id| {
+                let page = Box::into_raw(Box::new(Page([0; 65536])));
+                let mut texture = std::ptr::null_mut();
+                assert_eq!(
+                    rn_m2v_texture_import_surface(
+                        ptr,
+                        id,
+                        (*page).0.as_mut_ptr().cast(),
+                        65536,
+                        &desc,
+                        0,
+                        512,
+                        page.cast(),
+                        Some(release),
+                        None,
+                        &mut texture,
+                        error.as_mut_ptr(),
+                        error.len()
+                    ),
+                    0
+                );
+                texture
+            };
+            let active = import(1);
+            let idle = import(2);
+            assert!(!device.reclaim_imports());
+            rn_m2v_texture_release(idle);
+            let check = |entries: usize| {
+                let cache = device.host_cache.lock().unwrap();
+                assert_eq!(cache.recent.len(), entries);
+                assert_eq!(cache.recent_bytes, entries as u64 * 65536);
+                assert_eq!(cache.live.len(), entries);
+            };
+            check(2);
+            let mut tries = 0;
+            let new = retry_pressure(
+                || {
+                    tries += 1;
+                    if tries == 1 {
+                        Err(metal2vulkan_runtime::Error::Vulkan {
+                            call: "vkAllocateMemory",
+                            result: ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
+                        })
+                    } else {
+                        check(1);
+                        Ok(import(3))
+                    }
+                },
+                || device.reclaim_imports(),
+            )
+            .unwrap();
+            assert_eq!(tries, 2);
+            check(2);
+            rn_m2v_texture_release(active);
+            rn_m2v_texture_release(new);
+            assert!(device.reclaim_imports());
+            check(0);
+            assert!(!device.reclaim_imports());
+            assert_ne!(rn_m2v_wait_idle(ptr), 0);
+            rn_m2v_close(ptr);
+        }
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn pressure_retry_is_bounded_and_requires_reclamation() {
+        use ash::vk::Result as Vk;
+        use metal2vulkan_runtime::Error;
+        for (call, result, idle, expected) in [
+            (
+                "vkAllocateMemory",
+                Vk::ERROR_INVALID_EXTERNAL_HANDLE,
+                true,
+                (2, 1),
+            ),
+            (
+                "vkAllocateMemory",
+                Vk::ERROR_OUT_OF_DEVICE_MEMORY,
+                true,
+                (2, 1),
+            ),
+            (
+                "vkAllocateMemory",
+                Vk::ERROR_OUT_OF_HOST_MEMORY,
+                true,
+                (2, 1),
+            ),
+            (
+                "vkAllocateMemory",
+                Vk::ERROR_INVALID_EXTERNAL_HANDLE,
+                false,
+                (1, 1),
+            ),
+            ("vkAllocateMemory", Vk::ERROR_DEVICE_LOST, true, (1, 0)),
+            (
+                "vkGetMemoryHostPointerPropertiesEXT",
+                Vk::ERROR_INVALID_EXTERNAL_HANDLE,
+                true,
+                (1, 0),
+            ),
+        ] {
+            let (mut tries, mut sweeps) = (0, 0);
+            let r = retry_pressure::<()>(
+                || {
+                    tries += 1;
+                    Err(Error::Vulkan { call, result })
+                },
+                || {
+                    sweeps += 1;
+                    idle
+                },
+            );
+            assert!(r.is_err());
+            assert_eq!((tries, sweeps), expected);
+        }
+        let mut tries = 0;
+        let r = retry_pressure(
+            || {
+                tries += 1;
+                if tries == 1 {
+                    Err(Error::Vulkan {
+                        call: "vkAllocateMemory",
+                        result: Vk::ERROR_OUT_OF_DEVICE_MEMORY,
+                    })
+                } else {
+                    Ok(7)
+                }
+            },
+            || true,
+        );
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(tries, 2);
+        assert_eq!(retry_pressure(|| Ok(9), || unreachable!()).unwrap(), 9);
     }
 
     #[test]

@@ -112,6 +112,7 @@ impl<T> Default for HostImportCache<T> {
 // their retained IOSurface contexts release while VkDevice is still live.
 pub struct DeviceHandle {
     host_cache: Mutex<HostImportCache>,
+    small_buffers: Mutex<small_buffers::Tail<Block>>,
     pipeline_reflections: reflection::ReflectionCache,
     pacing: Mutex<pacing::Pacing>,
     mirror_limit: u64,
@@ -138,7 +139,7 @@ impl Drop for Release {
 
 pub struct BufferHandle {
     buffer: Buffer,
-    _block: metal2vulkan_runtime::Block,
+    _block: Arc<Block>,
 }
 
 pub struct LibraryHandle {
@@ -380,6 +381,7 @@ pub unsafe extern "C" fn rn_m2v_open(
         let samplers = Pool::grant(&device, IndexClass::Sampler)?;
         Ok(DeviceHandle {
             host_cache: Mutex::new(HostImportCache::default()),
+            small_buffers: Mutex::new(small_buffers::Tail::default()),
             pipeline_reflections: reflection::ReflectionCache::default(),
             pacing: Mutex::new(pacing::Pacing::default()),
             mirror_limit: surfaces::DEFAULT_LIMIT,
@@ -515,6 +517,7 @@ pub use surfaces::*;
 mod scanout;
 pub use scanout::*;
 
+mod small_buffers;
 mod resources;
 pub use resources::*;
 
