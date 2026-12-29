@@ -1,8 +1,8 @@
 use metal2vulkan_runtime::{
     ClearColor, ColorAttachmentDescriptor, CommandBufferStatus, Device, DeviceOptions,
-    FunctionDescriptor, IndexClass, Instance, Library, LoadAction, PixelFormat, PrimitiveType,
-    Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StoreAction,
-    TextureDescriptor, TextureType, TextureUsage,
+    FunctionDescriptor, IndexClass, Library, LoadAction, PixelFormat, PrimitiveType, Region,
+    RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StoreAction, TextureDescriptor,
+    TextureType, TextureUsage,
 };
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -12,10 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const LOADER: &str =
-    "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan.1.dylib";
-const ICD: &str =
-    "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan_radeon.dylib";
+#[path = "support/probe.rs"]
+mod probe;
+
 const SIDE: i32 = 8;
 const SEED_BYTE: u8 = 0x11;
 
@@ -144,22 +143,16 @@ fn run_in(root: &Path, scratch: &Path) -> Result<(), String> {
     let base = unsafe { rn_surface_base(surface.0) };
     let len = unsafe { rn_surface_alloc_size(surface.0) };
     let pitch = unsafe { rn_surface_bytes_per_row(surface.0) };
-    println!(
-        "iosurface: base {base:?} alloc {len} pitch {pitch} seed {seed_after_cpu}"
-    );
+    println!("iosurface: base {base:?} alloc {len} pitch {pitch} seed {seed_after_cpu}");
 
-    std::env::set_var("RN_VK_ICD", ICD);
-    let instance = unsafe { Instance::with_drivers(Some(Path::new(LOADER)), &[], &[]) }
-        .map_err(|e| format!("instance: {e}"))?;
+    let instance = probe::instance(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let devices = instance
         .physical_devices()
         .map_err(|e| format!("physical devices: {e}"))?;
     let physical = devices
         .first()
         .ok_or_else(|| "no Vulkan device".to_string())?;
-    physical
-        .check()
-        .map_err(|e| format!("below floor: {e}"))?;
+    physical.check().map_err(|e| format!("below floor: {e}"))?;
     let cache = scratch.join("cache");
     std::fs::create_dir_all(&cache).map_err(|e| format!("cache: {e}"))?;
     let mut options = DeviceOptions::default();

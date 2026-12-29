@@ -1,15 +1,12 @@
 use metal2vulkan_runtime::{
     ClearColor, ColorAttachmentDescriptor, CommandBufferStatus, Device, DeviceOptions,
-    FunctionDescriptor, IndexClass, Instance, Library, LoadAction, MemoryClass, PixelFormat,
-    PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StoreAction,
+    FunctionDescriptor, IndexClass, Library, LoadAction, MemoryClass, PixelFormat, PrimitiveType,
+    Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StoreAction,
     TextureDescriptor, TextureType, TextureUsage,
 };
-use std::path::Path;
 
-const LOADER: &str =
-    "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan.1.dylib";
-const ICD: &str =
-    "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan_radeon.dylib";
+#[path = "support/probe.rs"]
+mod probe;
 
 fn stage(library: &Library, name: &str) -> StageSource {
     let mut descriptor = FunctionDescriptor::new(library.function(name).unwrap());
@@ -27,10 +24,17 @@ fn write_f32(buf: &metal2vulkan_runtime::Buffer, values: &[f32]) {
 }
 
 fn main() {
-    std::env::set_var("RN_VK_ICD", ICD);
     let instance =
-        unsafe { Instance::with_drivers(Some(Path::new(LOADER)), &[], &[]) }.unwrap();
-    let physical = instance.physical_devices().unwrap().into_iter().next().unwrap();
+        probe::instance(&std::env::args().skip(1).collect::<Vec<_>>()).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+    let physical = instance
+        .physical_devices()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     physical.check().unwrap();
     let device = Device::new(&physical, DeviceOptions::default()).unwrap();
     device.grant_indices(IndexClass::Texture, 1, 8).unwrap();
@@ -44,7 +48,9 @@ fn main() {
     pipeline.fragment = Some(stage(&library, "ColorFill"));
     pipeline.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm));
     let state = device
-        .new_render_pipeline_state(&pipeline, |samplers| Ok((1..=samplers.len() as u32).collect()))
+        .new_render_pipeline_state(&pipeline, |samplers| {
+            Ok((1..=samplers.len() as u32).collect())
+        })
         .unwrap();
 
     let verts = device.take_block(MemoryClass::Shared, 256).unwrap();
@@ -75,7 +81,9 @@ fn main() {
     pass.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 0.0, 1.0);
     let mut encoder = commands.render_command_encoder(&pass).unwrap();
     encoder.set_render_pipeline_state(&state).unwrap();
-    encoder.set_vertex_buffer(Some(&vertex_array), 0, 0).unwrap();
+    encoder
+        .set_vertex_buffer(Some(&vertex_array), 0, 0)
+        .unwrap();
     encoder.set_vertex_buffer(Some(&tex_coords), 0, 1).unwrap();
     encoder.set_vertex_buffer(Some(&mvp), 0, 2).unwrap();
     encoder.set_fragment_buffer(Some(&color), 0, 0).unwrap();

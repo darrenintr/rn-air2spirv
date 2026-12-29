@@ -6,10 +6,16 @@
 #import <os/log.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #import "objects.h"
 #import "x420.h"
@@ -751,12 +757,29 @@ static void rn_apply_buffer_options(RedNaviM2VBuffer *out, MTLResourceOptions op
 
 typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
 
+// RNBinding retains its source function. Keep only the decoded metadata
+// and the immutable inputs used for this function's successful query.
+@interface RNFunctionBindingMetadata : NSObject {
+@public
+    RNMeta *root;
+    RedNaviM2VLibrary *library;
+    NSString *entry;
+    NSString *alias;
+    NSArray<NSValue *> *constants;
+    MTLFunctionOptions options;
+    BOOL specialized;
+}
+@end
+@implementation RNFunctionBindingMetadata
+@end
+
 @implementation RedNaviM2VFunction {
     uint64_t _traceID;
     RNM2VBitCodeHash _bitCodeHash;
     BOOL _hasBitCodeHash;
     RNMeta *_properties;
     NSDictionary *_dictionary;
+    RNFunctionBindingMetadata *_bindingMetadata;
 }
 - (instancetype)init {
     if ((self = [super init])) _traceID = rn_next_trace_id();
@@ -789,7 +812,29 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
     }
 }
 - (NSData *)bitcodeData { return [rn_metadata(self,RN_BITCODE) child:RN_CODE].code; }
-- (NSArray *)bindings { return rn_reflection(self).bindings; }
+- (NSArray *)bindings {
+    RNFunctionBindingMetadata *meta;
+    @synchronized (self) {
+        meta = _bindingMetadata;
+        if (!meta || meta->library != _library || meta->entry != _functionName ||
+            meta->alias != _specializedName || meta->constants != _constants ||
+            meta->options != _options || meta->specialized != _specialized) {
+            _bindingMetadata = nil;
+            RNMeta *root = rn_metadata(self, RN_BINDINGS);
+            if (!root) return nil;
+            meta = [RNFunctionBindingMetadata new];
+            meta->root = root;
+            meta->library = _library;
+            meta->entry = _functionName;
+            meta->alias = _specializedName;
+            meta->constants = _constants;
+            meta->options = _options;
+            meta->specialized = _specialized;
+            _bindingMetadata = meta;
+        }
+    }
+    return rn_bindings(meta->root, self);
+}
 - (NSArray *)arguments { return self.bindings; }
 - (id)returnType { return nil; }
 - (NSArray *)importedLibraries { return @[]; }
@@ -831,7 +876,7 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
     id<MTLArgumentEncoder> encoder=[self newArgumentEncoderWithBufferIndex:index];
     if (reflection) {
         *reflection=nil;
-        if (encoder) for (RNBinding *b in rn_reflection(self).bindings)
+        if (encoder) for (RNBinding *b in self.bindings)
             if (b.type==MTLBindingTypeBuffer && b.index==index) { *reflection=(id)b;break; }
     }
     return encoder;
@@ -1950,6 +1995,33 @@ static id rn_compile_graph(id<MTLDevice> device, MTLStitchedLibraryDescriptor *d
 
 static char g_rn_assertions_key;
 
+// Universal system libraries can be much larger than the AIR slice the
+// translator reads. Check and map the same descriptor so a symlink cannot
+// substitute a mutable file. Truncating a mapped file can fault the client.
+static dispatch_data_t rn_map_system_library(NSString *path) {
+    if (![path hasPrefix:@"/System/Library/"]) return nil;
+    char name[PATH_MAX];
+    if (![path getFileSystemRepresentation:name maxLength:sizeof(name)]) return nil;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return nil;
+    const uint32_t required = MNT_LOCAL | MNT_RDONLY | MNT_ROOTFS;
+    struct stat st;
+    struct statfs volume;
+    void *base = MAP_FAILED;
+    size_t length = 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        (uint64_t)st.st_size <= PTRDIFF_MAX && fstatfs(fd, &volume) == 0 &&
+        (volume.f_flags & required) == required) {
+        length = (size_t)st.st_size;
+        base = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+    close(fd);
+    if (base == MAP_FAILED) return nil;
+    dispatch_data_t data = dispatch_data_create(base, length, NULL, DISPATCH_DATA_DESTRUCTOR_MUNMAP);
+    if (!data) munmap(base, length);
+    return data;
+}
+
 @implementation RedNaviM2VDevice
 - (instancetype)initWithAcceleratorPort:(unsigned)port {
     if (!rn_device_admitted(port)) return nil;
@@ -2316,12 +2388,16 @@ static char g_rn_assertions_key;
     completionHandler(lib, error);
 }
 - (id)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+    dispatch_data_t mapped = rn_map_system_library(path);
+    if (mapped) return [self newLibraryWithData:mapped error:error];
     NSData *bytes = [NSData dataWithContentsOfFile:path];
     if (!bytes) {
         if (error) *error = [NSError errorWithDomain:@"rn-m2v" code:1 userInfo:@{NSLocalizedDescriptionKey: @"library file missing"}];
         return nil;
     }
-    dispatch_data_t data = dispatch_data_create(bytes.bytes, bytes.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    // Keep the immutable snapshot through the last dispatch data reference,
+    // including a library retained as input to a later stitching operation.
+    dispatch_data_t data = dispatch_data_create(bytes.bytes, bytes.length, NULL, ^{ (void)bytes; });
     return [self newLibraryWithData:data error:error];
 }
 - (id)newLibraryWithURL:(NSURL *)url error:(NSError **)error {

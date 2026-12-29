@@ -100,6 +100,22 @@ static void compositorQueueTest(void) {
     queue.completionQueue = a;
     queue.submissionQueue = a;
     CHECK(queue.completionQueue == a);
+    id<MTLCommandBuffer> reentrant = (id)command(queue);
+    __block unsigned deliveries = 0;
+    [reentrant addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        CHECK(dispatch_get_specific(&key) == &first && deliveries++ == 0);
+        [buffer addCompletedHandler:^(id<MTLCommandBuffer> nested) {
+            CHECK(nested == buffer && dispatch_get_specific(&key) == &first && deliveries++ == 1);
+        }];
+    }];
+    for (unsigned i = 2; i < 5; ++i) {
+        [reentrant addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            CHECK(dispatch_get_specific(&key) == &first && deliveries++ == i);
+        }];
+    }
+    [reentrant commit];
+    [reentrant waitUntilCompleted];
+    CHECK(deliveries == 5);
     TestCommand *c = command(queue);
     c.fence = dispatch_semaphore_create(0);
     id<MTLCommandBuffer> cb = (id)c;

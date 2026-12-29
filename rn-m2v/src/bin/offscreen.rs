@@ -1,18 +1,16 @@
 use metal2vulkan_runtime::{
-    ClearColor, ColorAttachmentDescriptor, CommandBufferStatus, ComputePipelineDescriptor,
-    Device, DeviceOptions, DispatchType, FunctionDescriptor, IndexClass, Instance, Library,
-    LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
-    RenderPipelineDescriptor, StageSource, StoreAction, TextureDescriptor, TextureType,
-    TextureUsage,
+    ClearColor, ColorAttachmentDescriptor, CommandBufferStatus, ComputePipelineDescriptor, Device,
+    DeviceOptions, DispatchType, FunctionDescriptor, IndexClass, Library, LoadAction, MemoryClass,
+    PixelFormat, PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor,
+    StageSource, StoreAction, TextureDescriptor, TextureType, TextureUsage,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const LOADER: &str =
-    "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan.1.dylib";
-const ICD: &str =
-    "/Library/GPUBundles/RedNaviMTLDriver.bundle/Contents/Resources/vk/libvulkan_radeon.dylib";
+#[path = "support/probe.rs"]
+mod probe;
+
 const SIDE: u32 = 8;
 const WORD: u32 = 0xA5A5_1234;
 
@@ -73,18 +71,14 @@ fn run() -> Result<(), String> {
 }
 
 fn run_in(root: &Path, scratch: &Path) -> Result<(), String> {
-    std::env::set_var("RN_VK_ICD", ICD);
-    let instance = unsafe { Instance::with_drivers(Some(Path::new(LOADER)), &[], &[]) }
-        .map_err(|e| format!("instance: {e}"))?;
+    let instance = probe::instance(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let devices = instance
         .physical_devices()
         .map_err(|e| format!("physical devices: {e}"))?;
     let physical = devices
         .first()
         .ok_or_else(|| "no Vulkan device".to_string())?;
-    physical
-        .check()
-        .map_err(|e| format!("below floor: {e}"))?;
+    physical.check().map_err(|e| format!("below floor: {e}"))?;
     let cache = scratch.join("cache");
     std::fs::create_dir_all(&cache).map_err(|e| format!("cache: {e}"))?;
     let mut options = DeviceOptions::default();
@@ -161,12 +155,8 @@ fn run_in(root: &Path, scratch: &Path) -> Result<(), String> {
         .new_render_pipeline_state(&render, |_| Ok(Vec::new()))
         .map_err(|e| format!("render state: {e}"))?;
 
-    let mut descriptor = TextureDescriptor::new(
-        TextureType::Type2D,
-        PixelFormat::RGBA8Unorm,
-        SIDE,
-        SIDE,
-    );
+    let mut descriptor =
+        TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
     descriptor.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
     let _textures = device
         .grant_indices(IndexClass::Texture, 1, 1)

@@ -179,6 +179,64 @@ fn core_display_real_metallib_offscreen() {
     }
 }
 
+#[path = "../src/bin/support/ws.rs"]
+mod ws;
+
+fn check_ws_outputs(
+    device: &Device,
+    library: &Library,
+    vertex: &str,
+    fragment: &str,
+    expected: &[PixelFormat],
+) {
+    let desc = ws::descriptor(library, vertex, library, fragment).unwrap();
+    let pipeline = device
+        .compile_render_pipeline(&desc, &Budget::standard())
+        .unwrap_or_else(|e| panic!("{vertex} + {fragment}: {e}"));
+    assert_eq!(pipeline.stages.len(), 2);
+    for stage in &pipeline.stages {
+        check_spirv(&stage.spirv);
+    }
+    for (slot, attachment) in pipeline.graphics.color_attachments.iter().enumerate() {
+        assert_eq!(
+            attachment.as_ref().map(|a| a.format),
+            expected.get(slot).copied(),
+            "{fragment} attachment {slot}"
+        );
+    }
+
+    // Validation alone can succeed after dropping a chroma result. Check the
+    // actual fragment output locations, excluding input variables and builtins.
+    let mut locations = std::collections::BTreeMap::new();
+    let mut outputs = Vec::new();
+    let mut words = &pipeline.stages[1].spirv[5..];
+    while !words.is_empty() {
+        let count = (words[0] >> 16) as usize;
+        assert!(count > 0);
+        let (op, rest) = words.split_at(count);
+        words = rest;
+        match op[0] & 0xffff {
+            71 if op[2] == 30 => {
+                locations.insert(op[1], op[3]);
+            } // OpDecorate Location
+            59 if op[3] == 3 => {
+                outputs.push(op[2]);
+            } // OpVariable Output
+            _ => {}
+        }
+    }
+    let mut slots: Vec<_> = outputs
+        .iter()
+        .filter_map(|id| locations.get(id).copied())
+        .collect();
+    slots.sort_unstable();
+    assert_eq!(
+        slots,
+        (0..expected.len() as u32).collect::<Vec<_>>(),
+        "{fragment}"
+    );
+}
+
 #[test]
 fn quartz_compositor_real_metallib_offscreen() {
     let bytes =
@@ -219,6 +277,15 @@ fn quartz_compositor_real_metallib_offscreen() {
     assert_eq!(pipeline.stages.len(), 2);
     for s in &pipeline.stages {
         check_spirv(&s.spirv);
+    }
+    let device = radv_profile();
+    for (vs, fs) in [
+        ("std_vert1_lpf", "brim_init_lpf"),
+        ("std_vert1_lph", "brim_init_lph"),
+        ("variable_blur_vert_lpf", "brim_jump_lpf"),
+        ("variable_blur_vert_lph", "brim_jump_lph"),
+    ] {
+        check_ws_outputs(&device, &library, vs, fs, &[PixelFormat::RG32Uint]);
     }
 }
 
@@ -287,6 +354,16 @@ fn skylight_compositor_real_metallib_offscreen() {
         for s in &pipeline.stages {
             check_spirv(&s.spirv);
         }
+    }
+    let y_uv = &[PixelFormat::R8Unorm, PixelFormat::RG8Unorm][..];
+    let uv = &[PixelFormat::RG8Unorm][..];
+    for (vs, fs, expected) in [
+        ("SimpleColorVertex", "ColorFillYCbCr", y_uv),
+        ("SimpleColorVertex", "ColorFillYCbCr_ChromaOnly", uv),
+        ("SimpleVertex", "SimpleTextureFragmentUV", uv),
+        ("SimpleVertex", "UberResampleLanczosFragmentYCbCr", y_uv),
+    ] {
+        check_ws_outputs(&device, &library, vs, fs, expected);
     }
 }
 

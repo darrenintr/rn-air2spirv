@@ -38,7 +38,9 @@ pub(crate) fn cstr<'a>(p: *const c_char) -> Result<&'a str, &'static str> {
 // Use the upstream exclusive loader API instead. The runtime can tear devices
 // down asynchronously, so the ICD must outlive even the last C device handle.
 // Keep a single pin per plugin image and reject attempts to mix different ICDs.
-fn direct_instance(loader: &str, icd: &str) -> Result<Instance, String> {
+/// Open a trusted loader and one exclusive ICD for the runtime or a standalone
+/// probe. The driver stays pinned for the lifetime of this library image.
+pub fn direct_instance(loader: &str, icd: &str) -> Result<Instance, String> {
     static DRIVER: OnceLock<(PathBuf, libloading::Library)> = OnceLock::new();
     let path = Path::new(icd)
         .canonicalize()
@@ -55,7 +57,7 @@ fn direct_instance(loader: &str, icd: &str) -> Result<Instance, String> {
         unsafe { lib.get::<ash::vk::PFN_vkGetInstanceProcAddr>(b"vk_icdGetInstanceProcAddr\0") }
             .map_err(|e| format!("ICD entry point: {e}"))?;
     unsafe { Instance::with_drivers(Some(Path::new(loader)), &[], &[*get_proc]) }
-        .map_err(|e| format!("exclusive RADV instance: {e}"))
+        .map_err(|e| format!("exclusive Vulkan instance: {e}"))
 }
 
 /// Open the consumer's Vulkan loader and ICD, then check every physical device

@@ -694,9 +694,12 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
     enc.commands = self;
     [self rnBegin:enc];
     for (NSUInteger i = 0; i < colorCount; i++) {
+        // A higher color index can extend the ABI array across empty slots.
+        // Never publish a resolve-only hole that wasn't sent to the runtime.
+        if (!colors[i].texture) continue;
         MTLRenderPassColorAttachmentDescriptor *att = attachments[i];
         RedNaviM2VTexture *tex = (RedNaviM2VTexture *)att.texture;
-        RedNaviM2VTexture *res = (RedNaviM2VTexture *)att.resolveTexture;
+        RedNaviM2VTexture *res = colors[i].resolve_texture ? (id)att.resolveTexture : nil;
         IOSurfaceRef surface = tex.iosurface, resolve = res.iosurface;
         if (!surface && !resolve) continue;
         [enc rnSetColorSurface:surface resolveSurface:resolve atIndex:i];

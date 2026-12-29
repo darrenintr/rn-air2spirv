@@ -108,15 +108,123 @@ static int checkLibrary(id<MTLDevice> device, NSString *file, NSString *entry) {
     return 0;
 }
 
+@protocol RNStitchingInput <NSObject>
+@property (nonatomic, readonly) dispatch_data_t stitchData;
+@end
+
+@protocol RNFunctionBindings <NSObject>
+@property (nonatomic, copy) NSString *functionName;
+@property (nonatomic, readonly) NSArray<id<MTLBinding>> *bindings;
+@property (nonatomic, readonly) NSArray<id<MTLBinding>> *arguments;
+@end
+
+static int checkFunctionBindings(id<MTLDevice> device) {
+    NSString *file = @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib";
+    id<MTLLibrary> library = [device newLibraryWithFile:file error:NULL];
+    __weak id weakFunction;
+    @autoreleasepool {
+        id<RNFunctionBindings> fn = (id)[library newFunctionWithName:@"ViewportToNDC"];
+        CHECK(fn);
+        weakFunction = fn;
+        NSArray<id<MTLBinding>> *expected = [library reflectionForFunctionWithName:@"ViewportToNDC"].bindings;
+        CHECK(expected.count);
+        NSMutableArray *replies = [NSMutableArray array];
+        dispatch_apply(4, dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^(size_t i) {
+            @autoreleasepool {
+                NSArray *reply = i % 2 ? fn.arguments : fn.bindings;
+                if (reply) @synchronized (replies) { [replies addObject:reply]; }
+            }
+        });
+        CHECK(replies.count == 4);
+        NSArray *next = fn.bindings;
+        for (NSArray<id<MTLBinding>> *reply in replies) {
+            CHECK(reply != next && reply.count == expected.count);
+            for (NSUInteger i = 0; i < expected.count; ++i) {
+                id<MTLBinding> a = reply[i], b = expected[i];
+                CHECK(a != next[i] && [a.name isEqual:b.name] && a.index == b.index &&
+                      a.type == b.type && a.access == b.access && a.used == b.used);
+            }
+        }
+        // Exercise the adapter's internal entry setter and a failed query.
+        fn.functionName = @"missing";
+        CHECK(!fn.bindings && !fn.arguments);
+        fn.functionName = @"ColorFill";
+        CHECK(fn.bindings.count == [library reflectionForFunctionWithName:@"ColorFill"].bindings.count);
+        fn.functionName = @"ViewportToNDC";
+        CHECK(fn.arguments.count == expected.count);
+    }
+    CHECK(!weakFunction);
+    puts("library: concurrent bindings, independent results, query recovery and function release passed");
+    return 0;
+}
+
+// Supply an AIR file exporting a visible function to check the bytes that
+// must survive until a later stitching request.
+static int checkLibrarySnapshot(id<MTLDevice> device, NSString *visible) {
+    NSString *source = visible ?: @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib";
+    NSData *original = [NSData dataWithContentsOfFile:source];
+    CHECK(original.length > 8);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    CHECK([fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:NULL]);
+    @try {
+        NSString *file = [dir stringByAppendingPathComponent:@"input.metallib"];
+        NSString *link = [dir stringByAppendingPathComponent:@"linked.metallib"];
+        NSString *missing = nil;
+        NSError *error = nil;
+        CHECK(![device newLibraryWithFile:missing error:&error] && error);
+        CHECK(![device newLibraryWithFile:file error:NULL]);
+        NSString *embeddedNUL = [NSString stringWithFormat:@"%@%Cextra", source, (unichar)0];
+        CHECK(![device newLibraryWithFile:embeddedNUL error:NULL]);
+        unichar invalid = 0xd800;
+        NSString *illFormed = [source stringByAppendingString:[NSString stringWithCharacters:&invalid length:1]];
+        CHECK(![device newLibraryWithFile:illFormed error:NULL]);
+        CHECK([original writeToFile:file atomically:NO]);
+        CHECK([fm createSymbolicLinkAtPath:link withDestinationPath:file error:NULL]);
+        id<MTLLibrary> library;
+        @autoreleasepool {
+            error = nil;
+            // A lexical system prefix is insufficient to trust this file.
+            NSString *alias = [@"/System/Library/../.." stringByAppendingString:link];
+            library = [device newLibraryWithFile:alias error:&error];
+            CHECK(library && !error);
+        }
+        CHECK([[NSData data] writeToFile:file atomically:NO]);
+        CHECK(![device newLibraryWithFile:link error:&error] && error);
+        CHECK([[original subdataWithRange:NSMakeRange(0, 8)] writeToFile:file atomically:NO]);
+        error = nil;
+        CHECK(![device newLibraryWithFile:link error:&error] && error);
+        CHECK([fm removeItemAtPath:file error:NULL]);
+        CHECK(library.functionNames.count > 0);
+        dispatch_data_t data = [(id<RNStitchingInput>)library stitchData];
+        if (visible) {
+            CHECK(data);
+            const void *bytes = NULL;
+            size_t length = 0;
+            __attribute__((objc_precise_lifetime)) dispatch_data_t mapped = dispatch_data_create_map(data, &bytes, &length);
+            CHECK(mapped && length == original.length && !memcmp(bytes, original.bytes, length));
+        } else {
+            CHECK(!data && [library newFunctionWithName:@"ViewportToNDC"]);
+        }
+    } @finally {
+        [fm removeItemAtPath:dir error:NULL];
+    }
+    puts("library: file snapshot, symlink, missing, empty and truncated inputs passed");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         alarm(45);
-        CHECK(argc == 2);
+        CHECK(argc == 2 || argc == 3);
         NSBundle *bundle = [NSBundle bundleWithPath:@(argv[1])];
         CHECK([bundle loadAndReturnError:NULL]);
         id<MTLDevice> device = [NSClassFromString(@"RedNaviM2VDevice") new];
         CHECK(device);
         @try {
+            CHECK(!checkFunctionBindings(device));
+            CHECK(!checkLibrarySnapshot(device, nil));
+            if (argc == 3) CHECK(!checkLibrarySnapshot(device, @(argv[2])));
             CHECK(!checkLibrary(device, @"/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib", @"fixed_vert_lph_spc"));
             CHECK(!checkLibrary(device, @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib", @"ViewportToNDC"));
             CHECK(!checkLibrary(device, @"/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib", @"UberCompositeFragment"));
