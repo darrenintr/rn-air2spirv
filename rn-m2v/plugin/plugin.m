@@ -315,14 +315,17 @@ static void pack_vertex(MTLVertexDescriptor *vd, rn_m2v_vertex_attr *attrs, rn_m
     memset(attrs, 0, sizeof(rn_m2v_vertex_attr) * 31);
     memset(layouts, 0, sizeof(rn_m2v_vertex_layout) * 31);
     if (!vd) return;
+    MTLVertexAttributeDescriptorArray *attributes = vd.attributes;
+    MTLVertexBufferLayoutDescriptorArray *vertexLayouts = vd.layouts;
     for (NSUInteger i = 0; i < 31; i++) {
-        MTLVertexAttributeDescriptor *a = vd.attributes[i];
+        MTLVertexAttributeDescriptor *a = attributes[i];
         attrs[i].format = (uint32_t)a.format;
         attrs[i].offset = (uint32_t)a.offset;
         attrs[i].buffer_index = (uint32_t)a.bufferIndex;
-        MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+        MTLVertexBufferLayoutDescriptor *l = vertexLayouts[i];
         layouts[i].buffer_index = (uint32_t)i;
-        layouts[i].stride = (l.stride == MTLBufferLayoutStrideDynamic) ? UINT32_MAX : (uint32_t)l.stride;
+        NSUInteger stride = l.stride;
+        layouts[i].stride = (stride == MTLBufferLayoutStrideDynamic) ? UINT32_MAX : (uint32_t)stride;
         layouts[i].step_function = (uint32_t)l.stepFunction;
         layouts[i].step_rate = (uint32_t)l.stepRate;
     }
@@ -467,17 +470,19 @@ static id rn_m2v_make_render_pipeline(rn_m2v_device *device, MTLRenderPipelineDe
     rn_m2v_vertex_layout layouts[31];
     rn_m2v_color_attachment colors[8];
     memset(colors, 0, sizeof(colors));
-    pack_vertex(desc.vertexDescriptor, attrs, layouts);
+    MTLVertexDescriptor *vertex = desc.vertexDescriptor;
+    pack_vertex(vertex, attrs, layouts);
+    MTLRenderPipelineColorAttachmentDescriptorArray *attachments = desc.colorAttachments;
     uint32_t color_count = 0;
     for (NSUInteger i = 0; i < 8; i++) {
-        MTLRenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[i];
+        MTLRenderPipelineColorAttachmentDescriptor *att = attachments[i];
         if (att.pixelFormat != MTLPixelFormatInvalid) {
             pack_color(att, &colors[i]);
             color_count = (uint32_t)(i + 1);
         }
     }
-    uint32_t attr_count = desc.vertexDescriptor ? 31 : 0;
-    uint32_t layout_count = desc.vertexDescriptor ? 31 : 0;
+    uint32_t attr_count = vertex ? 31 : 0;
+    uint32_t layout_count = vertex ? 31 : 0;
     rn_m2v_constant vconst[128], fconst[128];
     uint32_t vcount = pack_constants(v.constants, vconst, 128);
     uint32_t fcount = pack_constants(f.constants, fconst, 128);
@@ -1311,10 +1316,11 @@ typedef struct { uint8_t key[32]; } RNM2VBitCodeHash;
 }
 - (void)setTexture:(RedNaviM2VTexture *)texture atIndex:(NSUInteger)index {
     RN_ENCODE(rn_m2v_compute_set_texture(_commands.handle, rn_hold_texture(_commands,texture), (uint32_t)index, g_err, sizeof(g_err)));
-    if (!_commands.error && texture.iosurface &&
-        (texture.usage == MTLTextureUsageUnknown || (texture.usage & (MTLTextureUsageShaderWrite | 0x10000)))) {
-        [_commands.frame writeSurface:texture.iosurface store:YES];
-    }
+    IOSurfaceRef surface = texture.iosurface;
+    if (!surface) return;
+    MTLTextureUsage usage = texture.usage;
+    if (usage == MTLTextureUsageUnknown || (usage & (MTLTextureUsageShaderWrite | 0x10000)))
+        [_commands rnWriteSurface:surface store:YES];
 }
 - (void)setTextures:(const id<MTLTexture> [])textures withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
@@ -1470,7 +1476,7 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
 }
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
     RN_ENCODE(rn_m2v_render_set_color_store_action(_commands.handle, (uint32_t)storeAction, (uint32_t)colorAttachmentIndex, g_err, sizeof(g_err)));
-    if (!_commands.error && colorAttachmentIndex < 8) {
+    if (colorAttachmentIndex < 8) {
         BOOL storesColor = (storeAction == MTLStoreActionStore ||
                             storeAction == MTLStoreActionStoreAndMultisampleResolve ||
                             storeAction == MTLStoreActionUnknown);
@@ -1478,9 +1484,9 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
                               storeAction == MTLStoreActionStoreAndMultisampleResolve ||
                               storeAction == MTLStoreActionUnknown);
         if (_colorSurfaces[colorAttachmentIndex])
-            [_commands.frame writeSurface:_colorSurfaces[colorAttachmentIndex] store:storesColor];
+            [_commands rnWriteSurface:_colorSurfaces[colorAttachmentIndex] store:storesColor];
         if (_resolveSurfaces[colorAttachmentIndex])
-            [_commands.frame writeSurface:_resolveSurfaces[colorAttachmentIndex] store:storesResolve];
+            [_commands rnWriteSurface:_resolveSurfaces[colorAttachmentIndex] store:storesResolve];
     }
 }
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
@@ -1745,6 +1751,11 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
 #include "render_limits.inc"
 @end
 
+static inline void rnRecordBlitWrite(RedNaviM2VCommandBuffer *commands, RedNaviM2VTexture *texture) {
+    IOSurfaceRef surface = texture.iosurface;
+    if (surface) [commands rnWriteSurface:surface store:YES];
+}
+
 @implementation RedNaviM2VBlitEncoder
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
            sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toTexture:(id)destination
@@ -1768,7 +1779,7 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
                                           rn_hold_texture(_commands,(id)destination), (uint32_t)destinationSlice, (uint32_t)destinationLevel,
                                           (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y, (uint32_t)destinationOrigin.z,
                                           g_err, sizeof(g_err)));
-    if (!_commands.error) [_commands.frame writeSurface:((RedNaviM2VTexture *)destination).iosurface store:YES];
+    rnRecordBlitWrite(_commands,(id)destination);
 }
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel toTexture:(id)destination destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
     RedNaviM2VTexture *src = (RedNaviM2VTexture *)source;
@@ -1780,13 +1791,13 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
                      sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
                         toTexture:destination destinationSlice:destinationSlice + s destinationLevel:destinationLevel + l
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
-            if (_commands.error) return;
+            if (![_commands rnCanEncode]) return;
         }
     }
 }
 - (void)copyFromTexture:(id)source toTexture:(id)destination {
     RN_ENCODE(rn_m2v_blit_copy_texture(_commands.handle, rn_hold_texture(_commands,(id)source), rn_hold_texture(_commands,(id)destination), g_err, sizeof(g_err)));
-    if (!_commands.error) [_commands.frame writeSurface:((RedNaviM2VTexture *)destination).iosurface store:YES];
+    rnRecordBlitWrite(_commands,(id)destination);
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
     [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
@@ -1805,7 +1816,7 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
                                                  (uint32_t)destinationSlice, (uint32_t)destinationLevel,
                                                  (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y, (uint32_t)destinationOrigin.z,
                                                  (uint32_t)options, g_err, sizeof(g_err)));
-    if (!_commands.error) [_commands.frame writeSurface:((RedNaviM2VTexture *)destinationTexture).iosurface store:YES];
+    rnRecordBlitWrite(_commands,(id)destinationTexture);
 }
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
@@ -1835,7 +1846,7 @@ _Static_assert(sizeof(MTLScissorRect) == sizeof(uint64_t) * 4, "MTLScissorRect l
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
     RN_ENCODE(rn_m2v_blit_generate_mipmaps(_commands.handle, rn_hold_texture(_commands,(id)texture), g_err, sizeof(g_err)));
-    if (!_commands.error) [_commands.frame writeSurface:((RedNaviM2VTexture *)texture).iosurface store:YES];
+    rnRecordBlitWrite(_commands,(id)texture);
 }
 - (void)synchronizeResource:(id<MTLResource>)resource {
     if ([resource isKindOfClass:RedNaviM2VBuffer.class]) {

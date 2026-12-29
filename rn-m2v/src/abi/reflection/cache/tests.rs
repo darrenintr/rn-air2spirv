@@ -213,18 +213,88 @@ fn storage_limits_do_not_shorten_the_visitor_budget() {
     assert!(events.overflow);
     cache.publish(PipelineKey::new([42; 32]), events);
     assert!(cache.0.lock().unwrap().is_empty());
+}
 
-    let name = "b".repeat(MAX_PAYLOAD - 512);
+#[test]
+fn tiny_responses_grow_on_demand_and_evict_by_entry_count() {
+    let cache = RenderCache::default();
+    assert_eq!(cache.0.lock().unwrap().capacity(), 0);
     let key = |i: usize| PipelineKey::new([i as u8; 32]);
     for i in 0..MAX_RESPONSES {
         let mut events = Events::default();
-        events.push(Meta::default(), &name);
+        events.push(Meta::default(), "b");
         cache.publish(key(i), events);
+        if i == 0 {
+            assert!(cache.0.lock().unwrap().capacity() < MAX_RESPONSES);
+        }
     }
     assert!(cache.find(&key(0)).is_some());
     cache.publish(key(MAX_RESPONSES), Events::default());
     assert!(cache.find(&key(0)).is_some() && cache.find(&key(1)).is_none());
     let entries = cache.0.lock().unwrap();
     assert_eq!(entries.len(), MAX_RESPONSES);
-    assert!(entries.iter().all(|(_, e)| e.bytes() <= MAX_PAYLOAD));
+    assert!(entries.iter().map(|(_, e)| e.bytes()).sum::<usize>() < MAX_TOTAL);
+}
+
+#[test]
+fn a_large_response_evicts_multiple_entries_without_invalidating_a_replay() {
+    fn response(bytes: usize) -> Events {
+        let len = bytes - size_of::<(Meta, usize)>();
+        let mut events = Events {
+            entries: Vec::with_capacity(1),
+            names: Vec::with_capacity(len),
+            ..Events::default()
+        };
+        events.push(Meta::default(), &"x".repeat(len));
+        for i in 0..5 {
+            events.end_lane(i);
+        }
+        assert_eq!(events.bytes(), bytes);
+        events
+    }
+
+    let key = |i: usize| PipelineKey::new([i as u8; 32]);
+    let cache = RenderCache::default();
+    let small = MAX_TOTAL / MAX_RESPONSES;
+    let evictions = MAX_PAYLOAD / small;
+    assert!(evictions > 1);
+    cache.publish(key(0), response(small));
+    let held = cache.find(&key(0)).unwrap();
+    let weak = Arc::downgrade(&held);
+    for i in 1..MAX_RESPONSES {
+        cache.publish(key(i), response(small));
+    }
+    // Refresh an old key and check a duplicate cannot evict any entries.
+    assert!(cache.find(&key(1)).is_some());
+    cache.publish(key(1), response(MAX_PAYLOAD));
+    assert_eq!(cache.0.lock().unwrap().len(), MAX_RESPONSES);
+    cache.publish(key(MAX_RESPONSES), response(MAX_PAYLOAD));
+    {
+        let entries = cache.0.lock().unwrap();
+        assert_eq!(entries.len(), MAX_RESPONSES + 1 - evictions);
+        assert_eq!(
+            entries.iter().map(|(_, e)| e.bytes()).sum::<usize>(),
+            MAX_TOTAL
+        );
+        assert!(entries.iter().all(|(_, e)| e.bytes() <= MAX_PAYLOAD));
+    }
+    assert!(cache.find(&key(1)).is_some());
+    assert!(cache.find(&key(0)).is_none());
+    for i in 2..=evictions {
+        assert!(cache.find(&key(i)).is_none());
+    }
+    let mut lanes: [Lane; 5] = Default::default();
+    held.replay(&ReflectionSink {
+        callback: Some(collect),
+        lanes: lanes.each_mut().map(|v| std::ptr::from_mut(v).cast()),
+    })
+    .unwrap();
+    assert_eq!(lanes[0].len(), 1);
+    assert_eq!(
+        lanes[0][0].1,
+        vec![b'x'; small - size_of::<(Meta, usize)>()]
+    );
+    assert!(lanes[1..].iter().all(Vec::is_empty));
+    drop(held);
+    assert!(weak.upgrade().is_none());
 }

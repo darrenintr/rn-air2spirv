@@ -2,17 +2,15 @@
 //! The submit lock covers declaration through commit, never a GPU wait.
 //! Completion and publication run on the adapter's serial retirement lane.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::MutexGuard;
 
 static SUBMIT: Mutex<()> = Mutex::new(());
-static NEXT: AtomicU64 = AtomicU64::new(1);
 pub(super) fn lock() -> MutexGuard<'static, ()> {
     SUBMIT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(super) struct Flight {
-    pub generation: u64,
     pub queue: u64,
     pub depth: u8,
     pub command: CommandBuffer,
@@ -25,7 +23,6 @@ impl Flight {
         let depth = parents.iter().map(|p| p.depth).max().unwrap_or(0) + 1;
         Arc::new(Self {
             depth,
-            generation: NEXT.fetch_add(1, Ordering::Relaxed),
             queue,
             command: command.clone(),
             failed: AtomicBool::new(false),
@@ -75,18 +72,6 @@ pub(super) struct History {
     pub host_only: bool,
     pub lost: Option<u32>,
 }
-impl History {
-    pub fn confirm(&mut self, generation: u64, before: u32, after: u32, seen: u64) {
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|v| v.generation == generation)
-        {
-            self.baseline = confirmed(before, after, seen).then_some(after);
-            self.local = false;
-        }
-    }
-}
 
 // Do not keep an unbounded chain of failed or unretired generations.
 // Alias views use normal serialization, even on the same queue.
@@ -100,7 +85,7 @@ pub(super) fn can_recover(lost: Option<u32>, seed: u32, clear: bool) -> bool {
     lost.is_none_or(|old| clear || (seed != 0 && seed != old))
 }
 
-fn confirmed(before: u32, after: u32, seen: u64) -> bool {
+pub(super) fn confirmed(before: u32, after: u32, seen: u64) -> bool {
     before != 0 && after != 0 && before.checked_add(1) == Some(after) && u64::from(after) == seen
 }
 

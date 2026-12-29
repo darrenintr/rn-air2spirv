@@ -59,6 +59,73 @@ static TestCommand *command(RedNaviM2VQueue *queue) {
     return cb;
 }
 
+@interface GatedCommand : TestCommand
+@property(nonatomic, strong) dispatch_semaphore_t submitGate;
+@end
+@implementation GatedCommand
+- (BOOL)rnSubmit {
+    CHECK(!dispatch_semaphore_wait(_submitGate,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
+    return [super rnSubmit];
+}
+@end
+
+// Concurrent callers must share an outstanding wait and late callers must
+// observe closure. Completion includes callbacks, unlike surface publication.
+static void concurrentWaitsTest(void) {
+    RedNaviM2VQueue *queue = [RedNaviM2VQueue new];
+    for (unsigned fail = 0; fail <= 1; ++fail) {
+        GatedCommand *cmd = [GatedCommand new];
+        cmd.queue = queue;
+        cmd.failAt = fail;
+        cmd.submitGate = dispatch_semaphore_create(0);
+        cmd.fence = dispatch_semaphore_create(0);
+        id<MTLCommandBuffer> cb = (id)cmd;
+        dispatch_semaphore_t callback = dispatch_semaphore_create(0);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            [buffer waitUntilCompleted];
+            CHECK(!dispatch_semaphore_wait(callback,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
+        }];
+        [cb commit];
+        dispatch_queue_t workers = dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+        dispatch_group_t scheduled = dispatch_group_create(), published = dispatch_group_create();
+        dispatch_group_t completed = dispatch_group_create();
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        for (unsigned i = 0; i < 2; ++i) {
+            dispatch_group_async(scheduled,workers,^{
+                dispatch_semaphore_signal(ready);
+                [cb waitUntilScheduled];
+            });
+            dispatch_group_async(published,workers,^{
+                dispatch_semaphore_signal(ready);
+                CHECK([cmd commitAndWaitUntilSubmitted] == !fail);
+            });
+            dispatch_group_async(completed,workers,^{
+                dispatch_semaphore_signal(ready);
+                [cb waitUntilCompleted];
+            });
+        }
+        for (unsigned i = 0; i < 6; ++i)
+            CHECK(!dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC)));
+        CHECK(dispatch_group_wait(scheduled,DISPATCH_TIME_NOW));
+        CHECK(dispatch_group_wait(published,DISPATCH_TIME_NOW));
+        CHECK(dispatch_group_wait(completed,DISPATCH_TIME_NOW));
+        dispatch_semaphore_signal(cmd.submitGate);
+        CHECK(!dispatch_group_wait(scheduled,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC)));
+        [cb waitUntilScheduled];
+        if (!fail) {
+            CHECK(dispatch_group_wait(published,DISPATCH_TIME_NOW));
+            dispatch_semaphore_signal(cmd.fence);
+        }
+        CHECK(!dispatch_group_wait(published,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC)));
+        CHECK([cmd commitAndWaitUntilSubmitted] == !fail);
+        CHECK(dispatch_group_wait(completed,DISPATCH_TIME_NOW));
+        dispatch_semaphore_signal(callback);
+        CHECK(!dispatch_group_wait(completed,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC)));
+        [cb waitUntilCompleted];
+        CHECK(cmd.submits == 1 && cmd.waits == !fail);
+    }
+}
+
 static void handlerRegistrationTest(void) {
     RedNaviM2VQueue *queue = [RedNaviM2VQueue new];
     for (int fail = 0; fail <= 3; ++fail) {
@@ -331,6 +398,46 @@ static void drawablePresentationsTest(void) {
     CFRelease(surface);
 }
 
+static void deferredFrameTest(void) {
+    RedNaviM2VQueue *queue = [RedNaviM2VQueue new];
+    IOSurfaceRef surface = createTestSurface();
+    uint32_t seed = IOSurfaceGetSeed(surface);
+
+    TestCommand *empty = command(queue);
+    CHECK(!empty.frame);
+    [empty rnWriteSurface:NULL store:YES];
+    [empty rnWriteSurface:surface store:NO];
+    CHECK(!empty.frame);
+    [empty commitAndWaitUntilCompleted];
+    [empty rnWriteSurface:surface store:YES];
+    CHECK(!empty.error && !empty.frame && empty.submits == 1);
+
+    TestCommand *failed = command(queue);
+    [failed recordFailure:@"declined before first write"];
+    [failed rnWriteSurface:surface store:YES];
+    [failed commitAndWaitUntilCompleted];
+    CHECK(failed.error && !failed.frame && !failed.submits);
+
+    TestCommand *stored = command(queue);
+    [stored rnWriteSurface:surface store:YES];
+    RNM2VFrame *first = stored.frame;
+    CHECK([first hasOnlyOutput:surface]);
+    [stored rnWriteSurface:surface store:YES];
+    CHECK(stored.frame == first && [first hasOnlyOutput:surface]);
+    [stored rnWriteSurface:surface store:NO];
+    CHECK(!first.hasSurfaceWrites);
+    [stored commitAndWaitUntilCompleted];
+    CHECK(!stored.error && IOSurfaceGetSeed(surface) == seed);
+
+    TestDrawable *drawable = [TestDrawable new];
+    TestCommand *present = command(queue);
+    [(id<MTLCommandBuffer>)present presentDrawable:(id)drawable];
+    CHECK(present.frame && !present.frame.hasSurfaceWrites);
+    [present commitAndWaitUntilCompleted];
+    CHECK(!present.error && drawable.mode == 1 && IOSurfaceGetSeed(surface) == seed);
+    CFRelease(surface);
+}
+
 static void surfaceWritesTest(void) {
     IOSurfaceRef a = createTestSurface(), b = createTestSurface();
     IOSurfaceRef alias = IOSurfaceLookup(IOSurfaceGetID(a));
@@ -390,18 +497,20 @@ int main(void) {
         alarm(12);
         samplePositionsTest();
         handlerRegistrationTest();
+        concurrentWaitsTest();
         compositorQueueTest();
         orderedTicketsTest();
         discardedTicketsTest();
         drawablePresentationsTest();
         surfaceWritesTest();
+        deferredFrameTest();
         IOSurfaceRef surface = createTestSurface();
         uint32_t seed = IOSurfaceGetSeed(surface);
         RedNaviM2VQueue *queue = [RedNaviM2VQueue new];
         TestCommand *c = command(queue);
         c.fence = dispatch_semaphore_create(0);
-        [c.frame writeSurface:surface store:YES];
-        [c.frame writeSurface:surface store:YES];
+        [c rnWriteSurface:surface store:YES];
+        [c rnWriteSurface:surface store:YES];
         TestDrawable *d = [TestDrawable new], *t = [TestDrawable new], *min = [TestDrawable new];
         __weak id<MTLCommandBuffer> presenting = (id)c;
         d.onPresent = ^{
@@ -445,7 +554,7 @@ int main(void) {
             TestCommand *bad = command(queue);
             bad.failAt = failure;
             TestDrawable *unseen = [TestDrawable new];
-            [bad.frame writeSurface:surface store:YES];
+            [bad rnWriteSurface:surface store:YES];
             [(id<MTLCommandBuffer>)bad presentDrawable:(id)unseen];
             if (!failure) [bad recordFailure:@"encode failed"];
             CHECK([bad commitAndWaitUntilSubmitted] == NO);
@@ -453,11 +562,6 @@ int main(void) {
             CHECK(bad.error && !unseen.mode && IOSurfaceGetSeed(surface) == published);
             CHECK(bad.submits == (failure != 0) && bad.waits == (failure >= 2));
         }
-        TestCommand *discard = command(queue);
-        [discard.frame writeSurface:surface store:YES];
-        [discard.frame writeSurface:surface store:NO];
-        [discard commitAndWaitUntilCompleted];
-        CHECK(!discard.error && IOSurfaceGetSeed(surface) == published);
         TestCommand *invalid = command(queue);
         [(id<MTLCommandBuffer>)invalid presentDrawable:(id)min];
         [(id<MTLCommandBuffer>)invalid presentDrawable:(id)min];

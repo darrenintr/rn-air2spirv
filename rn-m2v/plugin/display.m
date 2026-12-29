@@ -42,6 +42,10 @@ static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode
 
 - (void)writeSurface:(IOSurfaceRef)surface store:(BOOL)store {
     if (!surface || _consumed) return;
+    if (!_writes && _singleWrite == (__bridge id)surface) {
+        if (!store) _singleWrite = nil;
+        return;
+    }
     // Hold the underlying IOSurface, not the encoder, descriptor or a borrowed
     // texture pointer. Different texture views may refer to the same surface.
     IOSurfaceID key = IOSurfaceGetID(surface);
@@ -131,6 +135,7 @@ static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode
     BOOL mirrored = _mirrored;
     BOOL (^publish)(IOSurfaceRef, uint32_t) = _publishOutput;
     __attribute__((objc_precise_lifetime)) id single = _singleWrite;
+    IOSurfaceID singleID = _singleID;
     NSDictionary *writes = _writes;
     __attribute__((objc_precise_lifetime)) id<MTLDrawable> drawable = _firstDrawable;
     RNM2VPresentationMode mode = _firstMode;
@@ -158,7 +163,7 @@ static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode
             // seed exactly once so the following LOAD sees this generation.
             if (!mirrored) continue;
         }
-        if (command) rn_m2v_command_surface_published(command, IOSurfaceGetID(surface), before, after);
+        if (command) rn_m2v_command_surface_published(command, single ? singleID : IOSurfaceGetID(surface), before, after);
     }
     if (drawable) presentDrawable(drawable, mode, time);
     for (dispatch_block_t present in presentations) present();

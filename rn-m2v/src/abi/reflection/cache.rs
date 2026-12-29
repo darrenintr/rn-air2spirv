@@ -7,7 +7,10 @@ use metal2vulkan::{
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
-const MAX_RESPONSES: usize = 8;
+// Bound keys and allocation overhead independently of the event and name
+// buffers. Most shader responses use much less than the per-response budget.
+const MAX_RESPONSES: usize = 64;
+const MAX_TOTAL: usize = 512 * 1024;
 const MAX_PAYLOAD: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -73,15 +76,23 @@ impl RenderCache {
     }
 
     fn publish(&self, key: PipelineKey, events: Events) {
-        if events.overflow {
+        let mut bytes = events.bytes();
+        if events.overflow || bytes > MAX_PAYLOAD {
             return;
         }
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.iter().any(|(k, _)| *k == key) {
-            return;
+        for (existing, response) in entries.iter() {
+            if *existing == key {
+                return;
+            }
+            bytes += response.bytes();
         }
-        if entries.len() == MAX_RESPONSES {
-            entries.pop();
+        // An in-flight replay can keep its own Arc alive after eviction.
+        while entries.len() == MAX_RESPONSES || bytes > MAX_TOTAL {
+            let Some((_, evicted)) = entries.pop() else {
+                return;
+            };
+            bytes -= evicted.bytes();
         }
         entries.insert(0, (key, Arc::new(events)));
     }

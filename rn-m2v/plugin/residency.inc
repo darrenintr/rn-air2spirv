@@ -57,5 +57,5 @@ void rn_declare(RedNaviM2VCommandBuffer *cmd,id v,NSUInteger usage) {
     rn_m2v_buffer *b=[v isKindOfClass:RedNaviM2VBuffer.class] ? ((RedNaviM2VBuffer *)v).handle : NULL;
     rn_m2v_icb *i=[v isKindOfClass:RNM2VIndirectBuffer.class] ? ((RNM2VIndirectBuffer *)v).handle : NULL;
     if (rn_m2v_use_resource(cmd.handle,b,t.handle,i,(uint32_t)usage,g_err,sizeof(g_err))) [cmd recordFailure:@(g_err)];
-    else if (t.iosurface && (usage & MTLResourceUsageWrite)) [cmd.frame writeSurface:t.iosurface store:YES];
+    else if (usage & MTLResourceUsageWrite) [cmd rnWriteSurface:t.iosurface store:YES];
 }

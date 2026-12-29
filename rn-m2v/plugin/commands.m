@@ -282,6 +282,8 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
     return YES;
 }
 
+typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWaitCompleted };
+
 @implementation RedNaviM2VCommandBuffer {
     // Monotonic. Avoid locking and retaining the atomic NSError on every
     // draw/bind. Commit and the first error both close this gate.
@@ -304,7 +306,7 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
     __weak RNM2VEncoder *_current;
     dispatch_group_t _scheduled, _published, _completed;
     MTLCommandBufferStatus _state;
-    BOOL _scheduleClosed, _retired, _waitsForEvent, _hostHandoff;
+    BOOL _scheduleClosed, _retired, _delivered, _waitsForEvent, _hostHandoff;
     BOOL _localHandoff, _hasEvent, _encodedPass;
     RedNaviM2VTexture *_localOutput;
     uint64_t _traceID;
@@ -312,15 +314,18 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
 - (instancetype)init {
     if ((self = [super init])) {
         atomic_init(&_encodingClosed, false);
-        _frame = [RNM2VFrame new];
-        _scheduled = dispatch_group_create();
-        _published = dispatch_group_create();
-        _completed = dispatch_group_create();
         _traceID = rn_next_trace_id();
     }
     return self;
 }
 - (uint64_t)globalTraceObjectID { return _traceID; }
+// Frame writes belong to the encoder until commit, just like resource
+// declarations. Discarding an output alone needs no tracking object.
+- (void)rnWriteSurface:(IOSurfaceRef)surface store:(BOOL)store {
+    if (!surface || ![self rnCanEncode]) return;
+    if (!_frame && store) _frame = [RNM2VFrame new];
+    [_frame writeSurface:surface store:store];
+}
 - (NSMutableDictionary *)userDictionary {
     @synchronized (self) {
         if (!_userDictionary) _userDictionary = [NSMutableDictionary new];
@@ -715,8 +720,8 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
         IOSurfaceRef surface = writes[i].color, resolve = writes[i].resolve;
         MTLStoreAction store = writes[i].store;
         BOOL both = store == MTLStoreActionStoreAndMultisampleResolve || store == MTLStoreActionUnknown;
-        if (surface) [_frame writeSurface:surface store:both || store == MTLStoreActionStore];
-        if (resolve) [_frame writeSurface:resolve store:both || store == MTLStoreActionMultisampleResolve];
+        if (surface) [self rnWriteSurface:surface store:both || store == MTLStoreActionStore];
+        if (resolve) [self rnWriteSurface:resolve store:both || store == MTLStoreActionMultisampleResolve];
     }
     return enc;
 }
@@ -794,6 +799,7 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
 - (void)rnQueueDrawable:(id<MTLDrawable>)drawable selector:(SEL)sel time:(CFTimeInterval)time {
     @synchronized (self) {
         if (_committed || self.error) return;
+        if (!_frame) _frame = [RNM2VFrame new];
         if (![_frame queueDrawable:drawable selector:sel time:time]) {
             [self recordFailure:@"invalid, duplicate or unsupported drawable presentation"];
             return;
@@ -900,7 +906,7 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
         handlers = _completedHandlers;
         _completedHandlers = nil;
     }
-    dispatch_group_leave(_published);
+    if (_published) dispatch_group_leave(_published);
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
     if (retired && !self.error) rnObserveDisplay(_times,retired,rnTime());
 #endif
@@ -908,7 +914,8 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
     [_callbacks notify:^{
         if (first) first((id)self);
         for (MTLCommandBufferHandler handler in handlers) handler((id)self);
-        dispatch_group_leave(self->_completed);
+        @synchronized (self) { self->_delivered = YES; }
+        if (self->_completed) dispatch_group_leave(self->_completed);
     }];
 #ifdef RN_M2V_DESKTOP
     if (submitted && !self.error) reportPacing(_queue, _handle);
@@ -938,7 +945,7 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
         _firstScheduled = nil;
         _scheduledHandlers = nil;
     }
-    dispatch_group_leave(_scheduled);
+    if (_scheduled) dispatch_group_leave(_scheduled);
     // Retire on a separate serial queue in exact submission order so the next
     // command buffer on this queue can submit while the GPU retires this one.
     [_queue.order retire:^{ [self rnRetireSubmitted:submitted]; }];
@@ -975,9 +982,6 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
         atomic_store_explicit(&_encodingClosed, true, memory_order_release);
         _committed = YES;
         _state = MTLCommandBufferStatusCommitted;
-        dispatch_group_enter(_scheduled);
-        dispatch_group_enter(_published);
-        dispatch_group_enter(_completed);
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
         if (_displayOutput && !_displayOutput.demoted) _times.queued = rnTime();
 #endif
@@ -985,32 +989,48 @@ static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNavi
         _ticket = nil;
     }
 }
-- (void)rnWait:(dispatch_group_t)group {
+// A waiter either observes the closed phase or installs its gate before
+// that phase closes. No waiter can create a new group after closure.
+- (void)rnWaitForPoint:(RNWaitPoint)point {
+    dispatch_group_t group;
     @synchronized (self) {
         if (!_committed) { [self recordFailure:@"wait before commit"]; return; }
+        // A CPU reader needs published pixels. A drawable may reenter on
+        // the retirement lane, where publication is still in progress.
+        if (point == RNWaitScheduled && _hostHandoff && ![_queue.order insideRetirement])
+            point = RNWaitPublished;
+        // A completion handler cannot wait for itself or its own serial lane.
+        if (point == RNWaitCompleted && [_callbacks insideCallback])
+            point = RNWaitPublished;
+        dispatch_group_t __strong *slot;
+        switch (point) {
+        case RNWaitScheduled:
+            if (_scheduleClosed) return;
+            slot = &_scheduled;
+            break;
+        case RNWaitPublished:
+            if (_retired) return;
+            slot = &_published;
+            break;
+        case RNWaitCompleted:
+            if (_delivered) return;
+            slot = &_completed;
+            break;
+        }
+        if (!*slot) {
+            *slot = dispatch_group_create();
+            dispatch_group_enter(*slot);
+        }
+        group = *slot;
     }
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
-- (void)waitUntilScheduled {
-    [self rnWait:_scheduled];
-    // A CPU consumer can start copying the shared IOSurface immediately on
-    // return. There is no display fence attached to these host pages. Wait
-    // for writeback and seed publication, never the client callback queue.
-    // A drawable may itself query the command while it is being presented.
-    if (_hostHandoff && ![_queue.order insideRetirement]) [self rnWait:_published];
-}
-- (void)waitUntilCompleted {
-    // A completion handler may wait on its own queue; it must never wait for
-    // itself, or for a callback queued behind it on the same serial lane.
-    RNM2VCallbacks *lane;
-    @synchronized (self) { lane = _callbacks; }
-    [self rnWait:[lane insideCallback] ? _published : _completed];
-}
-// CoreDisplay can consume an IOSurface as soon as this SPI returns. Merely
-// submitting the command is not sufficient for a GPU-to-host handoff.
+- (void)waitUntilScheduled { [self rnWaitForPoint:RNWaitScheduled]; }
+- (void)waitUntilCompleted { [self rnWaitForPoint:RNWaitCompleted]; }
+// CoreDisplay can consume an IOSurface as soon as this SPI returns.
 - (BOOL)commitAndWaitUntilSubmitted {
     [self commit];
-    [self rnWait:_localHandoff ? _scheduled : _published];
+    [self rnWaitForPoint:_localHandoff ? RNWaitScheduled : RNWaitPublished];
     return self.error == nil;
 }
 - (void)commitAndWaitUntilScheduled { [self commit]; [self waitUntilScheduled]; }

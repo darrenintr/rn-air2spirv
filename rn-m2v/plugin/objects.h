@@ -138,7 +138,9 @@ extern uint64_t rn_next_trace_id(void);
 @property (atomic, strong, readonly) NSError *error;
 @property (atomic, copy) NSString *label;
 @property (atomic) NSUInteger protectionOptions;
+// Absent until a stored IOSurface or drawable needs publication.
 @property (nonatomic, readonly) RNM2VFrame *frame;
+- (void)rnWriteSurface:(IOSurfaceRef)surface store:(BOOL)store;
 @property (nonatomic, readonly) BOOL committed;
 - (BOOL)rnCanEncode;
 - (void)rnHold:(id)resource;

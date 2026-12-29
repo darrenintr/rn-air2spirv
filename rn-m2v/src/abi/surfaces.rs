@@ -614,8 +614,11 @@ impl Surfaces {
         if !has_writes && parents.is_empty() {
             return Ok(());
         }
-        let flight = handoff::Flight::new(self.queue, command, parents);
-        self.flight = Some(flight.clone());
+        // Retain the flight before fallible blits so invalidate can still
+        // revoke this attempt. Only the installed histories need clones.
+        let flight = self
+            .flight
+            .insert(handoff::Flight::new(self.queue, command, parents));
         if !self.local && has_writes {
             let mut blit = command
                 .blit_command_encoder()
@@ -689,10 +692,7 @@ impl Surfaces {
         for a in &self.list {
             if let Some(m) = &a.import.mirror {
                 let mut h = m.history.lock().unwrap_or_else(|e| e.into_inner());
-                if h.latest
-                    .as_ref()
-                    .is_some_and(|latest| Arc::ptr_eq(latest, f))
-                {
+                if current_writer(&h.latest, f) {
                     *h = handoff::History {
                         lost: Some(a.seed),
                         ..Default::default()
@@ -835,25 +835,33 @@ fn published(seen: &AtomicU64, before: u32, after: u32) {
     );
 }
 
-// Check completion before taking any history lock. Only the same flight
-// under that lock may clear the hint, even if a generation number repeats.
-struct Publication<'a, T>(&'a Arc<T>);
+// Check completion before taking any history lock.
+fn published_writer<T>(
+    local: bool,
+    flight: Option<&Arc<T>>,
+    succeeded: impl FnOnce(&T) -> bool,
+) -> Option<&Arc<T>> {
+    let flight = flight?;
+    (!local && succeeded(flight)).then_some(flight)
+}
 
-impl<'a, T> Publication<'a, T> {
-    fn checked(
-        local: bool,
-        flight: Option<&'a Arc<T>>,
-        succeeded: impl FnOnce(&T) -> bool,
-    ) -> Option<Self> {
-        let flight = flight?;
-        (!local && succeeded(flight)).then_some(Self(flight))
-    }
+// The command and history each own a strong reference. Even a retry with
+// the same underlying command buffer must install a distinct flight.
+fn current_writer<T>(latest: &Option<Arc<T>>, writer: &Arc<T>) -> bool {
+    latest.as_ref().is_some_and(|f| Arc::ptr_eq(f, writer))
+}
 
-    fn settle(&self, latest: &Option<Arc<T>>, may_be_pending: &AtomicBool) {
-        if latest.as_ref().is_some_and(|f| Arc::ptr_eq(f, self.0)) {
-            may_be_pending.store(false, Ordering::Release);
-        }
-    }
+// A superseded writer can still advance the seed needed by its successor.
+// Return whether this writer owns the baseline and pending flag.
+fn record_publication<T>(
+    seen: &AtomicU64,
+    before: u32,
+    after: u32,
+    latest: &Option<Arc<T>>,
+    writer: &Arc<T>,
+) -> bool {
+    published(seen, before, after);
+    current_writer(latest, writer)
 }
 
 #[no_mangle]
@@ -866,7 +874,7 @@ pub unsafe extern "C" fn rn_m2v_command_surface_published(
     let Some(command) = command.as_ref() else {
         return;
     };
-    let Some(writer) = Publication::checked(
+    let Some(writer) = published_writer(
         command.surfaces.local,
         command.surfaces.flight.as_ref(),
         handoff::Flight::succeeded,
@@ -877,14 +885,12 @@ pub unsafe extern "C" fn rn_m2v_command_surface_published(
         if let Some(mirror) = &a.import.mirror {
             if a.usage.needs_sync(command.surfaces.render_may_write) && mirror.id == id {
                 let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
-                published(&mirror.seen, before, after);
-                h.confirm(
-                    writer.0.generation,
-                    before,
-                    after,
-                    mirror.seen.load(Ordering::Acquire),
-                );
-                writer.settle(&h.latest, &mirror.may_be_pending);
+                if record_publication(&mirror.seen, before, after, &h.latest, writer) {
+                    let seen = mirror.seen.load(Ordering::Acquire);
+                    h.baseline = handoff::confirmed(before, after, seen).then_some(after);
+                    h.local = false;
+                    mirror.may_be_pending.store(false, Ordering::Release);
+                }
             }
         }
     }
@@ -895,28 +901,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn late_publication_cannot_clear_a_distinct_writer_with_the_same_generation() {
-        let pending = AtomicBool::new(true);
+    fn late_publication_cannot_confirm_a_distinct_writer_with_identical_state() {
         let first = Arc::new(7u64);
         let second = Arc::new(7u64);
-        let late = Publication::checked(false, Some(&first), |_| true).unwrap();
-        late.settle(&None, &pending);
-        assert!(pending.load(Ordering::Acquire));
+        let late = published_writer(false, Some(&first), |_| true).unwrap();
+        assert!(!current_writer(&None, late));
         let latest = Some(second.clone());
-        late.settle(&latest, &pending);
-        assert!(pending.load(Ordering::Acquire));
-        let current = Publication::checked(false, Some(&second), |_| true).unwrap();
-        current.settle(&latest, &pending);
-        assert!(!pending.load(Ordering::Acquire));
+        assert!(!current_writer(&latest, late));
+        let current = published_writer(false, Some(&second), |_| true).unwrap();
+        assert!(current_writer(&latest, current));
         assert_eq!(Arc::strong_count(&second), 2);
+    }
+
+    #[test]
+    fn superseded_publication_advances_the_seed_for_the_chained_writer() {
+        let seen = AtomicU64::new(7);
+        let old = Arc::new(());
+        let writer = Arc::new(());
+        let latest = Some(writer.clone());
+        assert!(!record_publication(&seen, 7, 8, &latest, &old));
+        assert_eq!(seen.load(Ordering::Acquire), 8);
+        assert!(record_publication(&seen, 8, 9, &latest, &writer));
+        assert!(handoff::confirmed(8, 9, seen.load(Ordering::Acquire)));
+
+        // An intervening external write prevents baseline confirmation
+        // even though the current command itself completed.
+        seen.store(UNKNOWN, Ordering::Release);
+        assert!(!record_publication(&seen, 7, 8, &latest, &old));
+        assert!(record_publication(&seen, 8, 9, &latest, &writer));
+        assert!(!handoff::confirmed(8, 9, seen.load(Ordering::Acquire)));
     }
 
     #[test]
     fn failed_local_or_missing_flights_cannot_publish() {
         let flight = Arc::new(false);
-        assert!(Publication::checked(false, Some(&flight), |ok| *ok).is_none());
-        assert!(Publication::checked(true, Some(&flight), |_| panic!()).is_none());
-        assert!(Publication::<bool>::checked(false, None, |_| panic!()).is_none());
+        assert!(published_writer(false, Some(&flight), |ok| *ok).is_none());
+        assert!(published_writer(true, Some(&flight), |_| panic!()).is_none());
+        assert!(published_writer::<bool>(false, None, |_| panic!()).is_none());
     }
 
     #[test]
