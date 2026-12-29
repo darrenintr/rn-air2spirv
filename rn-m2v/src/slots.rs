@@ -7,8 +7,16 @@ type Free = Arc<Mutex<Vec<u32>>>;
 pub(crate) struct Pool(Free);
 pub(crate) struct Slots {
     free: Free,
-    ids: Vec<u32>,
+    ids: Ids,
 }
+
+// Texture and sampler handles need just one ID. Keep it inside the Arc
+// instead of allocating a second object while holding the free-list lock.
+enum Ids {
+    One(u32),
+    Many(Vec<u32>),
+}
+
 pub(crate) type Lease = Arc<Slots>;
 
 // Keep one strong reference for the typical pipeline, textures and samplers.
@@ -68,9 +76,15 @@ impl Pool {
                 given: free.len(),
             }));
         };
+        let ids = if n == 1 {
+            Ids::One(free.pop().expect("checked the available count"))
+        } else {
+            Ids::Many(free.split_off(start))
+        };
+        drop(free);
         Ok(Arc::new(Slots {
             free: self.0.clone(),
-            ids: free.split_off(start),
+            ids,
         }))
     }
 
@@ -87,15 +101,22 @@ impl Pool {
             return Ok(Vec::new());
         }
         let lease = self.reserve(count)?;
-        let ids = lease.ids.clone();
+        let ids = lease.ids().to_vec();
         *owner = Some(lease);
         Ok(ids)
     }
 }
 
 impl Slots {
+    fn ids(&self) -> &[u32] {
+        match &self.ids {
+            Ids::One(id) => std::slice::from_ref(id),
+            Ids::Many(ids) => ids,
+        }
+    }
+
     pub fn index(&self) -> u32 {
-        self.ids[0]
+        self.ids()[0]
     }
 }
 impl Drop for Slots {
@@ -103,7 +124,7 @@ impl Drop for Slots {
         self.free
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .append(&mut self.ids);
+            .extend_from_slice(self.ids());
     }
 }
 
@@ -143,6 +164,33 @@ mod tests {
     }
 
     #[test]
+    fn numbered_singleton_survives_replacement_until_completion() {
+        let pool = Pool(Arc::new(Mutex::new(vec![4, 3, 2, 1])));
+        let mut owner = None;
+        assert_eq!(pool.number(1, &mut owner).unwrap(), [1]);
+        let mut command = CommandLeases::default();
+        command.hold_optional(&owner);
+        let in_flight = std::mem::take(&mut command);
+
+        assert_eq!(pool.number(2, &mut owner).unwrap(), [3, 2]);
+        // A failed replacement must keep the current pipeline's IDs as well.
+        assert!(matches!(
+            pool.number(2, &mut owner),
+            Err(Error::Refused(Refusal::SamplerIds {
+                numbered: 2,
+                given: 1
+            }))
+        ));
+        let last = pool.one().unwrap();
+        assert_eq!(last.index(), 4);
+        assert!(pool.one().is_err());
+        drop(in_flight);
+        assert_eq!(pool.one().unwrap().index(), 1);
+        drop(owner);
+        assert_eq!(pool.reserve(3).unwrap().ids(), [1, 3, 2]);
+    }
+
+    #[test]
     fn repeated_bindings_keep_slots_until_each_command_retires() {
         let pool = Pool(Arc::new(Mutex::new((1..=8).collect())));
         let handles: Vec<_> = (0..8).map(|_| pool.one().unwrap()).collect();
@@ -173,7 +221,7 @@ mod tests {
         drop(retiring);
         assert!(other.one().is_ok());
         let others = pool.reserve(7).unwrap();
-        assert!(!others.ids.contains(&id));
+        assert!(!others.ids().contains(&id));
         assert!(pool.one().is_err());
         drop(second);
         assert_eq!(pool.one().unwrap().index(), id);
