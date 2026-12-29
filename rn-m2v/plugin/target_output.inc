@@ -12,23 +12,27 @@ static _Atomic unsigned long long rnPasses, rnLoads, rnCandidates, rnSnapshotTri
     rnSnapshotCopies, rnJoinedCopies, rnCopyRefusals, rnSnapshotReady, rnPoolDenied, rnDirectTries;
 #define RN_DCN_COUNT(counter) ((void)atomic_fetch_add_explicit(&(counter),1,memory_order_relaxed))
 
-// The encoder already checked the device, attachment count, resolves,
-// visibility buffer and sample positions. LOAD is native snapshot only.
-static BOOL rnEligibleTarget(RedNaviM2VTexture *tex, MTLRenderPassColorAttachmentDescriptor *att,
+// Check native-width actions before the ABI narrows them. LOAD is only
+// eligible for a later snapshot, never a first-pass redirect.
+static inline BOOL rnTargetActions(MTLLoadAction load, MTLStoreAction store, BOOL native) {
+    return store == MTLStoreActionStore && (load == MTLLoadActionClear ||
+           (native && (load == MTLLoadActionDontCare || load == MTLLoadActionLoad)));
+}
+
+// The encoder has checked the device, attachments, actions and samples.
+static BOOL rnEligibleTarget(RedNaviM2VTexture *tex, const rn_m2v_render_color_pass *color,
                              const rn_m2v_render_pass_info *pass, BOOL native) {
-    MTLLoadAction load = att.loadAction;
-    if ((load != MTLLoadActionClear &&
-         !(native && (load == MTLLoadActionDontCare || load == MTLLoadActionLoad))) ||
-        att.storeAction != MTLStoreActionStore || att.storeActionOptions ||
-        att.level || att.slice || att.depthPlane ||
+    if (color->level || color->slice || color->depth_plane ||
         (pass->render_target_width && (!native || pass->render_target_width != 1920)) ||
         (pass->render_target_height && (!native || pass->render_target_height != 1080)) ||
         pass->render_target_array_length > 1 ||
-        !tex.handle || tex.parentTexture || tex.buffer || tex.heap || tex.iosurfacePlane ||
+        !color->texture || tex.parentTexture || tex.buffer || tex.heap || tex.iosurfacePlane ||
         tex.pixelFormat != MTLPixelFormatBGRA8Unorm ||
         tex.textureType != MTLTextureType2D || tex.sampleCount != 1 || tex.depth != 1 ||
-        tex.mipmapLevelCount != 1 || tex.arrayLength != 1 ||
-        (!(tex.usage & MTLTextureUsageRenderTarget) && (!native || tex.usage)) || (tex.usage & MTLTextureUsageShaderWrite))
+        tex.mipmapLevelCount != 1 || tex.arrayLength != 1)
+        return NO;
+    MTLTextureUsage usage = tex.usage;
+    if ((!(usage & MTLTextureUsageRenderTarget) && (!native || usage)) || (usage & MTLTextureUsageShaderWrite))
         return NO;
     MTLTextureSwizzleChannels sw = tex.swizzle, identity = MTLTextureSwizzleChannelsDefault;
     IOSurfaceRef s = tex.iosurface;

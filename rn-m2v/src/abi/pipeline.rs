@@ -747,10 +747,10 @@ pub unsafe extern "C" fn rn_m2v_render_configured(
                 attach(f, &g.links[1])?;
             }
             if g.reflection.requested() {
-                g.reflection.render(
-                    descriptor
-                        .reflection(&metal2vulkan::Budget::standard())
-                        .map_err(|e| e.to_string())?,
+                device.render_reflections.render(
+                    device.device.translator(),
+                    &descriptor,
+                    &g.reflection,
                 )?;
             }
         }

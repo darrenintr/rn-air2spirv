@@ -164,6 +164,95 @@ static void compositorQueueTest(void) {
     puts("compositor: dispatch target, callbacks, reentrancy, shared target, reset and in-flight changes passed");
 }
 
+static void orderedTicketsTest(void) {
+    const NSUInteger count = 129, cancelled = 64;
+    RNM2VOrder *order = [RNM2VOrder new], *other = [RNM2VOrder new];
+    NSMutableArray<RNM2VTicket *> *tickets = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; ++i) [tickets addObject:[order reserve]];
+    RNM2VTicket *foreign = [other reserve];
+    [order resolve:foreign work:^{ abort(); }];
+    [other resolve:foreign work:nil];
+    [order resolve:nil work:^{ abort(); }];
+
+    dispatch_queue_t callers = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+    __block NSUInteger position = 0;
+    // Hold the first reservation while independent callers resolve the rest.
+    dispatch_apply(count - 1, callers, ^(size_t i) {
+        NSUInteger index = count - 1 - i;
+        if (index == cancelled) [order resolve:tickets[index] work:nil];
+        else [order resolve:tickets[index] work:^{ CHECK(position++ == index - (index > cancelled)); }];
+        [order resolve:tickets[index] work:^{ abort(); }];
+    });
+    [order resolve:[order reserve] work:^{
+        CHECK(position == count - 1);
+        dispatch_semaphore_signal(drained);
+    }];
+    CHECK(dispatch_semaphore_wait(drained, DISPATCH_TIME_NOW));
+    [order resolve:tickets.firstObject work:^{ CHECK(position++ == 0); }];
+    [order resolve:tickets.firstObject work:^{ abort(); }];
+    CHECK(!dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+
+    enum { lanes = 16 };
+    __block struct { BOOL started; unsigned visits[lanes]; } state = {0};
+    RNM2VTicket *gate = [order reserve];
+    // Each pair's reservations must run in order when resolved in reverse.
+    dispatch_apply(lanes, callers, ^(size_t lane) {
+        RNM2VTicket *first = [order reserve], *second = [order reserve];
+        [order resolve:second work:^{ CHECK(state.started && state.visits[lane]++ == 1); }];
+        [order resolve:first work:^{ CHECK(state.started && state.visits[lane]++ == 0); }];
+    });
+    RNM2VTicket *shared = [order reserve];
+    __block unsigned executions = 0;
+    dispatch_apply(2, callers, ^(size_t i) {
+        (void)i;
+        [order resolve:shared work:^{ ++executions; }];
+    });
+    [order resolve:gate work:^{ state.started = YES; }];
+    [order resolve:[order reserve] work:^{
+        for (unsigned lane = 0; lane < lanes; ++lane) CHECK(state.visits[lane] == 2);
+        CHECK(executions == 1);
+        dispatch_semaphore_signal(drained);
+    }];
+    CHECK(!dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+}
+
+static void discardedTicketsTest(void) {
+    RNM2VTicket *stale;
+    __weak RNM2VTicket *tail;
+    @autoreleasepool {
+        RNM2VOrder *order = [RNM2VOrder new];
+        stale = [order reserve];
+        for (unsigned i = 0; i < 4096; ++i) [order reserve];
+        RNM2VTicket *last = [order reserve];
+        tail = last;
+        [order resolve:last work:^{ abort(); }];
+    }
+    CHECK(!tail && stale);
+
+    RNM2VOrder *replacement = [RNM2VOrder new];
+    dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+    [replacement resolve:stale work:^{ abort(); }];
+    RNM2VTicket *head = [replacement reserve], *next = [replacement reserve];
+    [replacement resolve:head work:^{
+        [replacement resolve:head work:^{ abort(); }];
+        [replacement resolve:next work:^{ dispatch_semaphore_signal(drained); }];
+    }];
+    CHECK(!dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+
+    RNM2VTicket *completed;
+    __weak RNM2VTicket *following;
+    @autoreleasepool {
+        completed = [replacement reserve];
+        RNM2VTicket *ticket = [replacement reserve];
+        following = ticket;
+        [replacement resolve:ticket work:^{ dispatch_semaphore_signal(drained); }];
+        [replacement resolve:completed work:^{}];
+        CHECK(!dispatch_semaphore_wait(drained, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+    }
+    CHECK(completed && !following);
+}
+
 static void samplePositionsTest(void) {
     // Exercise Metal's exact-count validation with the production pass encoder.
     // This fixture has no GPU handle, so encoding stops at the Rust boundary.
@@ -302,6 +391,8 @@ int main(void) {
         samplePositionsTest();
         handlerRegistrationTest();
         compositorQueueTest();
+        orderedTicketsTest();
+        discardedTicketsTest();
         drawablePresentationsTest();
         surfaceWritesTest();
         IOSurfaceRef surface = createTestSurface();

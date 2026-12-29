@@ -8,6 +8,7 @@ use metal2vulkan::{
         RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
         VertexBufferLayoutDescriptor, VertexDescriptor,
     },
+    vk::Format,
     Budget,
 };
 use rn_m2v::*;
@@ -187,7 +188,7 @@ fn check_ws_outputs(
     library: &Library,
     vertex: &str,
     fragment: &str,
-    expected: &[PixelFormat],
+    expected: &[Format],
 ) {
     let desc = ws::descriptor(library, vertex, library, fragment).unwrap();
     let pipeline = device
@@ -285,7 +286,7 @@ fn quartz_compositor_real_metallib_offscreen() {
         ("variable_blur_vert_lpf", "brim_jump_lpf"),
         ("variable_blur_vert_lph", "brim_jump_lph"),
     ] {
-        check_ws_outputs(&device, &library, vs, fs, &[PixelFormat::RG32Uint]);
+        check_ws_outputs(&device, &library, vs, fs, &[Format::R32G32_UINT]);
     }
 }
 
@@ -355,8 +356,8 @@ fn skylight_compositor_real_metallib_offscreen() {
             check_spirv(&s.spirv);
         }
     }
-    let y_uv = &[PixelFormat::R8Unorm, PixelFormat::RG8Unorm][..];
-    let uv = &[PixelFormat::RG8Unorm][..];
+    let y_uv = &[Format::R8_UNORM, Format::R8G8_UNORM][..];
+    let uv = &[Format::R8G8_UNORM][..];
     for (vs, fs, expected) in [
         ("SimpleColorVertex", "ColorFillYCbCr", y_uv),
         ("SimpleColorVertex", "ColorFillYCbCr_ChromaOnly", uv),

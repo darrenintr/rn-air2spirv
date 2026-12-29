@@ -109,6 +109,21 @@ SPIRV_VAL="$HOME/rednavi/inputs/vk/spirv-val" bash tools/check.sh
 
 `SPIRV_VAL` 指向可信的 SPIRV-Tools；省略時只檢查模組頭及編譯結果，不做外部驗證。檢查使用上游 `amd-780m-radv` **離線資料**，不是 RX 7600 的實測。測試包含 compute、RGBA/BGRA、CoreDisplay 的 ColorFill / GPUPass、QuartzCore 合成管線、ABI 生命週期、拒絕載入和失敗回呼。輸出為不含 Vulkan loader 或 ICD 的測試 bundle。既有的 `src/bin` 及硬體測試只編譯，不執行；其中部分會開已安裝的 ICD，不能視為 CPU 測試。
 
+### 軟件 Vulkan 與系統著色器重播
+
+`rn_m2v_offscreen`、`rn_m2v_iosurface`、`rn_m2v_ws_colorfill` 和 `rn_m2v_ws_shaders` 可用 `--drivers LOADER ICD` 指定同一對可信的本機動態庫。測試程序只開啟指定 ICD。省略這組參數會使用已安裝的 RedNavi 驅動。以下命令要求先指定符合裝置能力要求的軟件 ICD，例如具備 macOS surface 支援的 Lavapipe。
+
+```bash
+: "${LOADER:?請指定 Vulkan loader 的絕對路徑}" "${LVP:?請指定 Lavapipe ICD 動態庫的絕對路徑}"
+for probe in offscreen iosurface ws_colorfill; do
+    cargo run --release --offline --locked --bin "rn_m2v_$probe" -- --drivers "$LOADER" "$LVP" || exit 1
+done
+cargo run --release --offline --locked --bin rn_m2v_ws_shaders -- \
+    --log "${LOG:?請指定含有管線配對的日誌}" --drivers "$LOADER" "$LVP"
+```
+
+重播工具讀取 `render pipeline asked` 記錄，分開統計成功、編譯失敗和缺少函數的配對。任一缺失均會傳回非零狀態。SkyLight 的亮度和色度雙輸出以 R8 和 RG8 測試，單獨色度用 RG8，QuartzCore 的 `brim` 整數輸出用 RG32Uint。離線測試會檢查八組管線的 Vulkan 附件格式及實際 SPIR-V 輸出位置。日誌缺少原程式的完整格式、頂點佈局和特化常數，重播只能驗證代表性組合。軟件裝置也無法驗證 RX 7600 的獨立顯存、DCN 鎖存或實際幀率。
+
 ## 顯示交接與候選版
 
 ```bash

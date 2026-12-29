@@ -112,6 +112,7 @@ impl<T> Default for HostImportCache<T> {
 // their retained IOSurface contexts release while VkDevice is still live.
 pub struct DeviceHandle {
     host_cache: Mutex<HostImportCache>,
+    render_reflections: reflection::RenderCache,
     pacing: Mutex<pacing::Pacing>,
     mirror_limit: u64,
     limits: DeviceLimits,
@@ -379,6 +380,7 @@ pub unsafe extern "C" fn rn_m2v_open(
         let samplers = Pool::grant(&device, IndexClass::Sampler)?;
         Ok(DeviceHandle {
             host_cache: Mutex::new(HostImportCache::default()),
+            render_reflections: reflection::RenderCache::default(),
             pacing: Mutex::new(pacing::Pacing::default()),
             mirror_limit: surfaces::DEFAULT_LIMIT,
             limits: DeviceLimits::read(&device, fp16),

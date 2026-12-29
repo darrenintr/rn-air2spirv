@@ -166,8 +166,14 @@ static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode
 }
 @end
 
-@interface RNM2VTicket : NSObject
-@property(nonatomic, copy) dispatch_block_t work;
+@interface RNM2VTicket : NSObject {
+@public
+    // Set before reservation returns. The token never retains its order.
+    NSObject *identity;
+    dispatch_block_t pending;
+    BOOL resolved;
+    RNM2VTicket *next;
+}
 @end
 @implementation RNM2VTicket
 @end
@@ -203,41 +209,70 @@ static void presentDrawable(id<MTLDrawable> drawable, RNM2VPresentationMode mode
 @end
 
 @implementation RNM2VOrder {
-    NSMutableArray<RNM2VTicket *> *_tickets;
+    NSObject *_identity;
+    RNM2VTicket *_head, *_tail;
     dispatch_queue_t _worker;
     dispatch_queue_t _retireWorker;
 }
 - (instancetype)init {
     if ((self = [super init])) {
-        _tickets = [NSMutableArray new];
+        _identity = [NSObject new];
         _worker = dispatch_queue_create("org.rednavi.m2v.ordered-frames", DISPATCH_QUEUE_SERIAL);
         _retireWorker = dispatch_queue_create("org.rednavi.m2v.retire-frames", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(_retireWorker, (__bridge void *)self, (__bridge void *)self, NULL);
     }
     return self;
 }
+- (void)dealloc {
+    // Iteratively unlink even when a caller retains an outstanding ticket.
+    RNM2VTicket *head = _head;
+    _head = nil;
+    _tail = nil;
+    while (head) {
+        RNM2VTicket *next = head->next;
+        head->next = nil;
+        head->pending = nil;
+        head = next;
+    }
+}
 - (RNM2VTicket *)reserve {
     RNM2VTicket *ticket = [RNM2VTicket new];
-    @synchronized (self) { [_tickets addObject:ticket]; }
+    ticket->identity = _identity;
+    @synchronized (self) {
+        if (_tail) _tail->next = ticket;
+        else _head = ticket;
+        _tail = ticket;
+    }
     return ticket;
 }
 - (void)resolve:(RNM2VTicket *)ticket work:(dispatch_block_t)work {
+    if (!ticket || ticket->identity != _identity) return;
     @synchronized (self) {
-        if (!ticket || ticket.work || ![_tickets containsObject:ticket]) return;
-        ticket.work = work ?: ^{}; // cancelled before commit: unblock later buffers
-        while (_tickets.firstObject.work) {
-            dispatch_block_t next = _tickets.firstObject.work;
-            [_tickets removeObjectAtIndex:0];
+        if (ticket->resolved) return;
+        ticket->resolved = YES;
+        dispatch_block_t accepted = work ?: ^{}; // Cancellation still unblocks later buffers.
+        dispatch_block_t next = ^{ @autoreleasepool { accepted(); } };
+        if (ticket != _head) {
+            ticket->pending = next;
+            return;
+        }
+        do {
+            RNM2VTicket *head = _head;
+            _head = head->next;
+            head->next = nil;
+            head->pending = nil;
+            if (!_head) _tail = nil;
             // Submission is a scheduling hint. Inherit explicit QoS but do not
             // block GPU progress behind a caller waiting on its own serial queue.
             dispatch_queue_t hint = self.submissionQueue;
             int relative = 0;
             qos_class_t qos = hint ? dispatch_queue_get_qos_class(hint, &relative) : QOS_CLASS_UNSPECIFIED;
-            dispatch_block_t run = ^{ @autoreleasepool { next(); } };
+            dispatch_block_t run = next;
             if (qos != QOS_CLASS_UNSPECIFIED)
                 run = dispatch_block_create_with_qos_class(0, qos, relative, run);
             dispatch_async(_worker, run);
-        }
+            next = _head ? _head->pending : nil;
+        } while (next);
     }
 }
 - (BOOL)insideRetirement {

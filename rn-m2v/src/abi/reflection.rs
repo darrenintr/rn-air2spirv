@@ -3,8 +3,13 @@
 use super::*;
 use metal2vulkan::{reflection::*, Budget};
 
+mod cache;
+pub(super) use cache::RenderCache;
+use cache::Events;
+
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct Meta {
     kind: u32,
     depth: u32,
@@ -18,16 +23,20 @@ pub struct Meta {
     alignment: u64,
 }
 type Visit = extern "C" fn(*mut c_void, &Meta, *const u8, usize);
-struct Writer {
+struct Writer<'a> {
     context: *mut c_void,
     callback: Visit,
     left: u32,
+    recording: Option<&'a mut Events>,
 }
-impl Writer {
+impl Writer<'_> {
     fn emit(&mut self, m: Meta, name: &str) -> Option<()> {
         self.left = self.left.checked_sub(1)?;
         if m.depth > 64 {
             return None;
+        }
+        if let Some(events) = self.recording.as_deref_mut() {
+            events.push(m, name);
         }
         (self.callback)(self.context, &m, name.as_ptr(), name.len());
         Some(())
@@ -246,6 +255,7 @@ pub unsafe extern "C" fn rn_m2v_metadata(
         context,
         callback,
         left: 65536,
+        recording: None,
     };
     if visitor.describe(linked, what).is_some() {
         0
@@ -265,15 +275,27 @@ impl ReflectionSink {
     pub(super) fn requested(&self) -> bool {
         self.callback.is_some()
     }
-    fn send(&self, lane: usize, bindings: &[Binding]) -> Result<(), String> {
-        let mut output = Writer {
-            context: self.lanes[lane],
-            callback: self.callback.ok_or("no reflection callback")?,
-            left: 65536,
-        };
-        if output.context.is_null() {
+    fn destination(&self, lane: usize) -> Result<(*mut c_void, Visit), String> {
+        let callback = self.callback.ok_or("no reflection callback")?;
+        let context = self.lanes[lane];
+        if context.is_null() {
             return Err("no reflection destination".into());
         }
+        Ok((context, callback))
+    }
+    fn send(
+        &self,
+        lane: usize,
+        bindings: &[Binding],
+        recording: Option<&mut Events>,
+    ) -> Result<(), String> {
+        let (context, callback) = self.destination(lane)?;
+        let mut output = Writer {
+            context,
+            callback,
+            left: 65536,
+            recording,
+        };
         for b in bindings {
             output
                 .binding(b)
@@ -282,14 +304,30 @@ impl ReflectionSink {
         Ok(())
     }
     pub(super) fn compute(&self, r: ComputePipelineReflection) -> Result<(), String> {
-        self.send(0, r.bindings())
+        self.send(0, r.bindings(), None)
     }
     pub(super) fn render(&self, r: RenderPipelineReflection) -> Result<(), String> {
-        self.send(0, r.vertex_bindings())?;
-        self.send(1, r.fragment_bindings())?;
-        self.send(2, r.tile_bindings())?;
-        self.send(3, r.object_bindings())?;
-        self.send(4, r.mesh_bindings())
+        self.send_render(&r, None)
+    }
+    fn send_render(
+        &self,
+        r: &RenderPipelineReflection,
+        mut recording: Option<&mut Events>,
+    ) -> Result<(), String> {
+        let lanes = [
+            r.vertex_bindings(),
+            r.fragment_bindings(),
+            r.tile_bindings(),
+            r.object_bindings(),
+            r.mesh_bindings(),
+        ];
+        for (lane, bindings) in lanes.into_iter().enumerate() {
+            self.send(lane, bindings, recording.as_deref_mut())?;
+            if let Some(events) = recording.as_deref_mut() {
+                events.end_lane(lane);
+            }
+        }
+        Ok(())
     }
 }
 

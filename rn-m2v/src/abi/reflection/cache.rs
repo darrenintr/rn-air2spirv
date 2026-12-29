@@ -1,0 +1,113 @@
+//! Explicit pipeline reflection decodes AIR even when the runtime already
+//! has the compiled pipeline. Keep only the visitor's owned values per device.
+use super::{Meta, ReflectionSink};
+use metal2vulkan::{
+    cache::PipelineKey, device::Device, pipeline::RenderPipelineDescriptor, Budget,
+};
+use std::mem::size_of;
+use std::sync::{Arc, Mutex};
+
+const MAX_RESPONSES: usize = 8;
+const MAX_PAYLOAD: usize = 64 * 1024;
+
+#[derive(Default)]
+pub(super) struct Events {
+    // Cumulative name and lane offsets preserve empty names and empty lanes.
+    entries: Vec<(Meta, usize)>,
+    names: Vec<u8>,
+    lane_ends: [usize; 5],
+    overflow: bool,
+}
+
+impl Events {
+    fn bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<(Meta, usize)>() + self.names.capacity()
+    }
+
+    // The storage bound limits only the cache. The original visitor keeps
+    // sending every event under its existing per-lane count and depth limits.
+    pub(super) fn push(&mut self, meta: Meta, name: &str) {
+        if self.overflow {
+            return;
+        }
+        let needed = (self.entries.len() + 1) * size_of::<(Meta, usize)>() + self.names.len();
+        if needed.saturating_add(name.len()) > MAX_PAYLOAD {
+            self.overflow = true;
+            return;
+        }
+        self.names.extend_from_slice(name.as_bytes());
+        self.entries.push((meta, self.names.len()));
+        self.overflow = self.bytes() > MAX_PAYLOAD;
+    }
+
+    pub(super) fn end_lane(&mut self, lane: usize) {
+        self.lane_ends[lane] = self.entries.len();
+    }
+
+    fn replay(&self, sink: &ReflectionSink) -> Result<(), String> {
+        let (mut begin, mut offset) = (0, 0);
+        for (lane, end) in self.lane_ends.into_iter().enumerate() {
+            // Validate each destination in order, even for a lane with no
+            // bindings. A later bad destination must not suppress earlier calls.
+            let (context, visit) = sink.destination(lane)?;
+            for (meta, next) in &self.entries[begin..end] {
+                let name = &self.names[offset..*next];
+                visit(context, meta, name.as_ptr(), name.len());
+                offset = *next;
+            }
+            begin = end;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(in crate::abi) struct RenderCache(Mutex<Vec<(PipelineKey, Arc<Events>)>>);
+
+impl RenderCache {
+    fn find(&self, key: &PipelineKey) -> Option<Arc<Events>> {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let index = entries.iter().position(|(k, _)| k == key)?;
+        entries[..=index].rotate_right(1);
+        Some(Arc::clone(&entries[0].1))
+    }
+
+    fn publish(&self, key: PipelineKey, events: Events) {
+        if events.overflow {
+            return;
+        }
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if entries.len() == MAX_RESPONSES {
+            entries.pop();
+        }
+        entries.insert(0, (key, Arc::new(events)));
+    }
+
+    pub(in crate::abi) fn render(
+        &self,
+        translator: &Device,
+        descriptor: &RenderPipelineDescriptor,
+        sink: &ReflectionSink,
+    ) -> Result<(), String> {
+        // The translator explicitly keys reflection by the whole descriptor.
+        // A concurrent miss may duplicate work. Never hold the lock across
+        // translation or a callback, which may re-enter and evict this entry.
+        let key = translator.queried_render_descriptor_key(descriptor);
+        if let Some(events) = self.find(&key) {
+            return events.replay(sink);
+        }
+        let response = descriptor
+            .reflection(&Budget::standard())
+            .map_err(|e| e.to_string())?;
+        let mut events = Events::default();
+        sink.send_render(&response, Some(&mut events))?;
+        self.publish(key, events);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

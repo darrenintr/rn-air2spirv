@@ -23,6 +23,8 @@ static BOOL busy, failPublish, allowLocal, failCopy;
 static dispatch_semaphore_t fence;
 static int failAt;
 static uint32_t expectedColors = 1;
+static MTLRenderPassDescriptor *editAfterCapture;
+static BOOL rejectBegin;
 
 struct rn_target_link *rn_target_open(void) { return (void *)&spare[1]; }
 void rn_target_close(struct rn_target_link *link) {}
@@ -131,6 +133,27 @@ int rn_m2v_render_begin_samples(rn_m2v_command *cmd, const rn_m2v_render_color_p
         CHECK(colors[n-1].texture == original);
     }
     chosen=colors[0].texture;
+    if (rejectBegin) {
+        snprintf(err,len,"test pass refused");
+        return 1;
+    }
+    if (editAfterCapture) {
+        const rn_m2v_render_color_pass *c = &colors[0];
+        CHECK(c->level == 1 && c->slice == 2 && c->depth_plane == 3);
+        CHECK(c->resolve_texture == (void *)&spare[13]);
+        CHECK(c->resolve_level == 4 && c->resolve_slice == 5 && c->resolve_depth_plane == 6);
+        CHECK(c->store_action == MTLStoreActionMultisampleResolve);
+        CHECK(depth && depth->texture == original && depth->level == 7 && depth->slice == 8);
+        CHECK(depth->resolve_texture == c->resolve_texture && depth->resolve_level == 9 &&
+              depth->resolve_slice == 10 && depth->resolve_depth_plane == 11);
+        CHECK(stencil && stencil->texture == original && stencil->level == 12 && stencil->slice == 13);
+        CHECK(stencil->resolve_texture == c->resolve_texture && stencil->resolve_level == 14 &&
+              stencil->resolve_slice == 15 && stencil->resolve_depth_plane == 16);
+        // Re-enter synchronously to detect any reads after the ABI boundary.
+        editAfterCapture.colorAttachments[0].resolveTexture = nil;
+        editAfterCapture.colorAttachments[0].storeAction = MTLStoreActionStore;
+        editAfterCapture = nil;
+    }
     return 0;
 }
 void rn_m2v_render_end(rn_m2v_command *c) {}
@@ -252,6 +275,51 @@ static void checkSparseResolve(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *
     CFRelease(untouched);
 }
 
+// The stub consumes subresource indices without submitting them to a GPU.
+// Only the captured resolve is stored, even if the caller reuses the descriptor.
+static void checkAttachmentCapture(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *base) {
+    IOSurfaceRef out = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@8, (id)kIOSurfaceHeight:@8,
+        (id)kIOSurfaceBytesPerRow:@64, (id)kIOSurfaceBytesPerElement:@4,
+        (id)kIOSurfacePixelFormat:@(0x42475241)});
+    CHECK(out);
+    RedNaviM2VTexture *resolve = [RedNaviM2VTexture new];
+    resolve.device = queue.device;
+    resolve.handle = (void *)&spare[13];
+    resolve.iosurface = out;
+    MTLRenderPassDescriptor *pass = [base copy];
+    MTLRenderPassColorAttachmentDescriptor *c = pass.colorAttachments[0];
+    c.level = 1; c.slice = 2; c.depthPlane = 3;
+    c.resolveTexture = (id)resolve;
+    c.resolveLevel = 4; c.resolveSlice = 5; c.resolveDepthPlane = 6;
+    c.storeAction = MTLStoreActionMultisampleResolve;
+    MTLRenderPassDepthAttachmentDescriptor *d = pass.depthAttachment;
+    d.texture = c.texture; d.level = 7; d.slice = 8;
+    d.resolveTexture = (id)resolve;
+    d.resolveLevel = 9; d.resolveSlice = 10; d.resolveDepthPlane = 11;
+    MTLRenderPassStencilAttachmentDescriptor *t = pass.stencilAttachment;
+    t.texture = c.texture; t.level = 12; t.slice = 13;
+    t.resolveTexture = (id)resolve;
+    t.resolveLevel = 14; t.resolveSlice = 15; t.resolveDepthPlane = 16;
+    IOSurfaceRef src = c.texture.iosurface;
+    uint32_t before = IOSurfaceGetSeed(src), result = IOSurfaceGetSeed(out);
+    TestCommand *bad = [TestCommand new];
+    bad.queue = queue;
+    rejectBegin = YES;
+    CHECK(![(id<MTLCommandBuffer>)bad renderCommandEncoderWithDescriptor:pass]);
+    rejectBegin = NO;
+    CHECK(bad.error && ![bad rnCanEncode]);
+    CHECK(![(id<MTLCommandBuffer>)bad renderCommandEncoderWithDescriptor:pass]);
+    CHECK(![bad commitAndWaitUntilSubmitted]);
+    CHECK(IOSurfaceGetSeed(src) == before && IOSurfaceGetSeed(out) == result);
+    editAfterCapture = pass;
+    TestCommand *good = standard(queue,pass,NO,NO);
+    CHECK(!editAfterCapture && [good commitAndWaitUntilSubmitted]);
+    CHECK(![good rnCanEncode] && ![(id<MTLCommandBuffer>)good renderCommandEncoderWithDescriptor:base]);
+    CHECK(IOSurfaceGetSeed(src) == before && IOSurfaceGetSeed(out) != result);
+    CFRelease(out);
+}
+
 // A rejected first clear must never turn into a late snapshot. The same
 // restrictions apply to LOAD even though only the late path can handle it.
 static void checkExclusions(RedNaviM2VQueue *queue, MTLRenderPassDescriptor *base) {
@@ -361,6 +429,7 @@ int main(int argc, char **argv) {
         CHECK(argc == 1);
         checkResidency(queue, pass);
         checkSparseResolve(queue, pass);
+        checkAttachmentCapture(queue, pass);
         RNM2VOutputContract full={YES,YES,YES}, none={NO,NO,NO};
         CHECK([encode(queue,pass,full,NO,NO) commitAndWaitUntilSubmitted]); // ordinary client
         RNM2VEnableTargets(queue.device);

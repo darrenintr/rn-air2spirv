@@ -269,6 +269,19 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
     [*rest addObject:[handler copy]];
 }
 
+// Read only for actual resolves. Keep the validated subresource values for
+// the ABI instead of fetching the same descriptor properties a second time.
+static inline BOOL rnReadResolve(MTLRenderPassAttachmentDescriptor *att, RedNaviM2VTexture *tex,
+                                 id device, uint32_t *level, uint32_t *slice, uint32_t *plane) {
+    if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != device) return NO;
+    const NSUInteger l = att.resolveLevel, s = att.resolveSlice, p = att.resolveDepthPlane;
+    if ((l | s | p) > UINT32_MAX) return NO;
+    *level = (uint32_t)l;
+    *slice = (uint32_t)s;
+    *plane = (uint32_t)p;
+    return YES;
+}
+
 @implementation RedNaviM2VCommandBuffer {
     // Monotonic. Avoid locking and retaining the atomic NSError on every
     // draw/bind. Commit and the first error both close this gate.
@@ -468,7 +481,7 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
     if (_finalPass) { [self recordFailure:@"compute after final display pass"]; return nil; }
     if (![self rnMaterializeOutput]) return nil;
 #endif
-    if (self.error || _committed) return nil;
+    if (![self rnCanEncode]) return nil;
     if (rn_m2v_compute_begin_ex(_handle, (uint32_t)dispatchType, g_err, sizeof(g_err))) {
         [self recordFailure:@(g_err)];
         return nil;
@@ -486,7 +499,7 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
 #ifdef RN_M2V_DCN_TARGETS
 - (id<MTLRenderCommandEncoder>)rnFinalEncoder:(MTLRenderPassDescriptor *)descriptor
                                     contract:(RNM2VOutputContract)contract {
-    if (_committed || self.error || _current || _displayOutput) return nil;
+    if (![self rnCanEncode] || _current || _displayOutput) return nil;
     BOOL exclusive = contract.displayOnly && contract.noOtherReaders && contract.unmodifiedOutput;
     return [self rnRender:[descriptor copy] allowTarget:exclusive native:NO];
 }
@@ -499,15 +512,21 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
     if (_finalPass) { [self recordFailure:@"another pass after exclusive display output"]; return nil; }
     if (![self rnMaterializeOutput]) return nil;
 #endif
-    if (self.error || _committed) return nil;
+    if (![self rnCanEncode]) return nil;
     if (!desc) { [self recordFailure:@"missing render pass descriptor"]; return nil; }
+    id device = _queue.device;
     rn_m2v_render_color_pass colors[8];
     memset(colors, 0, sizeof(colors));
     uint32_t colorCount = 0;
-    BOOL anyAttachment = NO;
+    // The encoder retains the surfaces captured below. Publish only after
+    // the runtime accepts the pass, without revisiting mutable descriptors.
+    RedNaviM2VRenderEncoder *enc = nil;
+    struct ColorWrite { IOSurfaceRef color, resolve; MTLStoreAction store; } writes[8];
+    unsigned writeCount = 0;
     MTLRenderPassColorAttachmentDescriptorArray *attachments = desc.colorAttachments;
 #ifdef RN_M2V_DCN_TARGETS
     RedNaviM2VTexture *target = nil;
+    MTLLoadAction primaryLoad = MTLLoadActionDontCare;
 #endif
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *att = attachments[i];
@@ -517,104 +536,103 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
         // when there's no color texture to pass to the runtime for it.
         if (target && (raw || att.resolveTexture)) target = nil;
 #endif
-        if (!raw) continue;
+        if (!raw) {
+#ifdef RN_M2V_DCN_TARGETS
+            if (!i) primaryLoad = att.loadAction;  // preserve the native LOAD counter
+#endif
+            continue;
+        }
         RedNaviM2VTexture *tex = (RedNaviM2VTexture *)raw;
-        if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != _queue.device ||
-            att.level > UINT32_MAX || att.slice > UINT32_MAX || att.depthPlane > UINT32_MAX) {
+        const NSUInteger level = att.level, slice = att.slice, plane = att.depthPlane;
+        if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != device ||
+            (level | slice | plane) > UINT32_MAX) {
             [self recordFailure:@"unsupported render color attachment"]; return nil;
         }
         RedNaviM2VTexture *resTex = (RedNaviM2VTexture *)att.resolveTexture;
-        if (resTex) {
-            if (![resTex isKindOfClass:RedNaviM2VTexture.class] || resTex.device != _queue.device ||
-                att.resolveLevel > UINT32_MAX || att.resolveSlice > UINT32_MAX || att.resolveDepthPlane > UINT32_MAX) {
-                [self recordFailure:@"unsupported render color resolve attachment"]; return nil;
-            }
+        if (resTex && !rnReadResolve(att,resTex,device,&colors[i].resolve_level,
+                                     &colors[i].resolve_slice,&colors[i].resolve_depth_plane)) {
+            [self recordFailure:@"unsupported render color resolve attachment"]; return nil;
         }
+        MTLLoadAction load = att.loadAction;
+        MTLStoreAction store = att.storeAction;
+        IOSurfaceRef surface = tex.iosurface;
 #ifdef RN_M2V_DCN_TARGETS
-        if (i == 0 && !resTex && tex.iosurface && tex.width == 1920 && tex.height == 1080)
-            target = tex;
+        if (i == 0) {
+            primaryLoad = load;
+            if (!resTex && surface && tex.width == 1920 && tex.height == 1080 &&
+                rnTargetActions(load,store,native) && !att.storeActionOptions)
+                target = tex;
+        }
 #endif
         colors[i].texture = rn_hold_texture(self,tex);
-        colors[i].level = (uint32_t)att.level;
-        colors[i].slice = (uint32_t)att.slice;
-        colors[i].depth_plane = (uint32_t)att.depthPlane;
-        colors[i].load_action = (uint32_t)att.loadAction;
-        colors[i].store_action = (uint32_t)att.storeAction;
+        colors[i].level = (uint32_t)level;
+        colors[i].slice = (uint32_t)slice;
+        colors[i].depth_plane = (uint32_t)plane;
+        colors[i].load_action = (uint32_t)load;
+        colors[i].store_action = (uint32_t)store;
         MTLClearColor clear = att.clearColor;
         colors[i].clear_r = clear.red;
         colors[i].clear_g = clear.green;
         colors[i].clear_b = clear.blue;
         colors[i].clear_a = clear.alpha;
-        colors[i].resolve_texture = rn_hold_texture(self,resTex);
-        colors[i].resolve_level = (uint32_t)att.resolveLevel;
-        colors[i].resolve_slice = (uint32_t)att.resolveSlice;
-        colors[i].resolve_depth_plane = (uint32_t)att.resolveDepthPlane;
+        if (resTex) colors[i].resolve_texture = rn_hold_texture(self,resTex);
+        IOSurfaceRef resolve = colors[i].resolve_texture ? resTex.iosurface : NULL;
+        if (colors[i].texture && (surface || resolve)) {
+            if (!enc) enc = [RedNaviM2VRenderEncoder new];
+            [enc rnSetColorSurface:surface resolveSurface:resolve atIndex:i];
+            writes[writeCount++] = (struct ColorWrite){surface, resolve, store};
+        }
         colorCount = (uint32_t)(i + 1);
-        anyAttachment = YES;
     }
     rn_m2v_render_depth_pass depth = {0};
     BOOL hasDepth = NO;
-    if (desc.depthAttachment.texture) {
-        MTLRenderPassDepthAttachmentDescriptor *att = desc.depthAttachment;
-        RedNaviM2VTexture *tex = (RedNaviM2VTexture *)att.texture;
-        if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != _queue.device ||
-            att.level > UINT32_MAX || att.slice > UINT32_MAX) {
+    MTLRenderPassDepthAttachmentDescriptor *depthAtt = desc.depthAttachment;
+    RedNaviM2VTexture *depthTex = (id)depthAtt.texture;
+    if (depthTex) {
+        const NSUInteger level = depthAtt.level, slice = depthAtt.slice;
+        if (![depthTex isKindOfClass:RedNaviM2VTexture.class] || depthTex.device != device ||
+            (level | slice) > UINT32_MAX) {
             [self recordFailure:@"unsupported render depth attachment"]; return nil;
         }
-        RedNaviM2VTexture *resTex = nil;
-        if (att.resolveTexture) {
-            resTex = (RedNaviM2VTexture *)att.resolveTexture;
-            if (![resTex isKindOfClass:RedNaviM2VTexture.class] || resTex.device != _queue.device ||
-                att.resolveLevel > UINT32_MAX || att.resolveSlice > UINT32_MAX || att.resolveDepthPlane > UINT32_MAX) {
-                [self recordFailure:@"unsupported render depth resolve attachment"]; return nil;
-            }
+        RedNaviM2VTexture *resTex = (id)depthAtt.resolveTexture;
+        if (resTex && !rnReadResolve(depthAtt,resTex,device,&depth.resolve_level,
+                                     &depth.resolve_slice,&depth.resolve_depth_plane)) {
+            [self recordFailure:@"unsupported render depth resolve attachment"]; return nil;
         }
-        rn_hold_texture(self,tex); rn_hold_texture(self,resTex);
-        depth.texture = tex.handle;
-        depth.level = (uint32_t)att.level;
-        depth.slice = (uint32_t)att.slice;
-        depth.load_action = (uint32_t)att.loadAction;
-        depth.store_action = (uint32_t)att.storeAction;
-        depth.clear_depth = att.clearDepth;
-        depth.resolve_texture = resTex ? resTex.handle : NULL;
-        depth.resolve_level = (uint32_t)att.resolveLevel;
-        depth.resolve_slice = (uint32_t)att.resolveSlice;
-        depth.resolve_depth_plane = (uint32_t)att.resolveDepthPlane;
-        depth.resolve_filter = (uint32_t)att.depthResolveFilter;
+        depth.texture = rn_hold_texture(self,depthTex);
+        if (resTex) depth.resolve_texture = rn_hold_texture(self,resTex);
+        depth.level = (uint32_t)level;
+        depth.slice = (uint32_t)slice;
+        depth.load_action = (uint32_t)depthAtt.loadAction;
+        depth.store_action = (uint32_t)depthAtt.storeAction;
+        depth.clear_depth = depthAtt.clearDepth;
+        depth.resolve_filter = (uint32_t)depthAtt.depthResolveFilter;
         hasDepth = YES;
-        anyAttachment = YES;
     }
     rn_m2v_render_stencil_pass stencil = {0};
     BOOL hasStencil = NO;
-    if (desc.stencilAttachment.texture) {
-        MTLRenderPassStencilAttachmentDescriptor *att = desc.stencilAttachment;
-        RedNaviM2VTexture *tex = (RedNaviM2VTexture *)att.texture;
-        if (![tex isKindOfClass:RedNaviM2VTexture.class] || tex.device != _queue.device ||
-            att.level > UINT32_MAX || att.slice > UINT32_MAX) {
+    MTLRenderPassStencilAttachmentDescriptor *stencilAtt = desc.stencilAttachment;
+    RedNaviM2VTexture *stencilTex = (id)stencilAtt.texture;
+    if (stencilTex) {
+        const NSUInteger level = stencilAtt.level, slice = stencilAtt.slice;
+        if (![stencilTex isKindOfClass:RedNaviM2VTexture.class] || stencilTex.device != device ||
+            (level | slice) > UINT32_MAX) {
             [self recordFailure:@"unsupported render stencil attachment"]; return nil;
         }
-        RedNaviM2VTexture *resTex = nil;
-        if (att.resolveTexture) {
-            resTex = (RedNaviM2VTexture *)att.resolveTexture;
-            if (![resTex isKindOfClass:RedNaviM2VTexture.class] || resTex.device != _queue.device ||
-                att.resolveLevel > UINT32_MAX || att.resolveSlice > UINT32_MAX || att.resolveDepthPlane > UINT32_MAX) {
-                [self recordFailure:@"unsupported render stencil resolve attachment"]; return nil;
-            }
+        RedNaviM2VTexture *resTex = (id)stencilAtt.resolveTexture;
+        if (resTex && !rnReadResolve(stencilAtt,resTex,device,&stencil.resolve_level,
+                                     &stencil.resolve_slice,&stencil.resolve_depth_plane)) {
+            [self recordFailure:@"unsupported render stencil resolve attachment"]; return nil;
         }
-        rn_hold_texture(self,tex); rn_hold_texture(self,resTex);
-        stencil.texture = tex.handle;
-        stencil.level = (uint32_t)att.level;
-        stencil.slice = (uint32_t)att.slice;
-        stencil.load_action = (uint32_t)att.loadAction;
-        stencil.store_action = (uint32_t)att.storeAction;
-        stencil.clear_stencil = att.clearStencil;
-        stencil.resolve_texture = resTex ? resTex.handle : NULL;
-        stencil.resolve_level = (uint32_t)att.resolveLevel;
-        stencil.resolve_slice = (uint32_t)att.resolveSlice;
-        stencil.resolve_depth_plane = (uint32_t)att.resolveDepthPlane;
-        stencil.resolve_filter = (uint32_t)att.stencilResolveFilter;
+        stencil.texture = rn_hold_texture(self,stencilTex);
+        if (resTex) stencil.resolve_texture = rn_hold_texture(self,resTex);
+        stencil.level = (uint32_t)level;
+        stencil.slice = (uint32_t)slice;
+        stencil.load_action = (uint32_t)stencilAtt.loadAction;
+        stencil.store_action = (uint32_t)stencilAtt.storeAction;
+        stencil.clear_stencil = stencilAtt.clearStencil;
+        stencil.resolve_filter = (uint32_t)stencilAtt.stencilResolveFilter;
         hasStencil = YES;
-        anyAttachment = YES;
     }
     const NSUInteger width = desc.renderTargetWidth, height = desc.renderTargetHeight;
     const NSUInteger layers = desc.renderTargetArrayLength, samplesPerPixel = desc.defaultRasterSampleCount;
@@ -628,12 +646,12 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
     passInfo.default_raster_sample_count = (uint32_t)samplesPerPixel;
     RedNaviM2VBuffer *visibility = (id)desc.visibilityResultBuffer;
     if (visibility) {
-        if (![visibility isKindOfClass:RedNaviM2VBuffer.class] || visibility.device != _queue.device) {
+        if (![visibility isKindOfClass:RedNaviM2VBuffer.class] || visibility.device != device) {
             [self recordFailure:@"foreign visibility result buffer"]; return nil;
         }
         passInfo.visibility_result_buffer = rn_hold_buffer(self,visibility);
     }
-    if (!anyAttachment && (!passInfo.render_target_width || !passInfo.render_target_height)) {
+    if (!colorCount && !hasDepth && !hasStencil && (!passInfo.render_target_width || !passInfo.render_target_height)) {
         [self recordFailure:@"unsupported render attachments"]; return nil;
     }
     MTLSamplePosition samples[8];
@@ -648,23 +666,23 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
     for (NSUInteger i=0;i<count;i++) { xy[i][0]=samples[i].x; xy[i][1]=samples[i].y; }
 #ifdef RN_M2V_DCN_TARGETS
     if (allowTarget && !_displayOutput && !_current && !_localOutput) {
-        RNM2VTargetPool *pool = objc_getAssociatedObject(_queue.device,&targetKey);
+        RNM2VTargetPool *pool = objc_getAssociatedObject(device,&targetKey);
 #ifdef RN_M2V_FX314
-        if (pool && RNM2VFXActive(_queue.device)) pool = nil;
+        if (pool && RNM2VFXActive(device)) pool = nil;
 #endif
         if (pool && native) {
             RN_DCN_COUNT(rnPasses);
-            if (attachments[0].loadAction == MTLLoadActionLoad) RN_DCN_COUNT(rnLoads);
+            if (primaryLoad == MTLLoadActionLoad) RN_DCN_COUNT(rnLoads);
         }
         BOOL eligible = pool && target && !hasDepth && !hasStencil && !visibility && !count &&
-                        !desc.rasterizationRateMap && rnEligibleTarget(target,attachments[0],&passInfo,native);
+                        !desc.rasterizationRateMap && rnEligibleTarget(target,&colors[0],&passInfo,native);
         // LOAD must keep the original pixels. Only a first full overwrite
         // may redirect to an empty slot. Never retry a failed lease here.
         if (eligible && colors[0].load_action != MTLLoadActionLoad &&
             !_frame.hasSurfaceWrites && !_hasEvent && !_encodedPass &&
             !_localSets.count && !_queue.rnSets.count) {
             if (native) RN_DCN_COUNT(rnDirectTries);
-            _displayOutput = [pool acquire:target device:[(RedNaviM2VDevice *)_queue.device rnHandle]
+            _displayOutput = [pool acquire:target device:[(RedNaviM2VDevice *)device rnHandle]
                                     native:native];
             if (_displayOutput) {
                 colors[0].texture = _displayOutput.texture;
@@ -690,20 +708,12 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
         [self recordFailure:@(g_err)];
         return nil;
     }
-    RedNaviM2VRenderEncoder *enc = [RedNaviM2VRenderEncoder new];
+    if (!enc) enc = [RedNaviM2VRenderEncoder new];
     enc.commands = self;
     [self rnBegin:enc];
-    for (NSUInteger i = 0; i < colorCount; i++) {
-        // A higher color index can extend the ABI array across empty slots.
-        // Never publish a resolve-only hole that wasn't sent to the runtime.
-        if (!colors[i].texture) continue;
-        MTLRenderPassColorAttachmentDescriptor *att = attachments[i];
-        RedNaviM2VTexture *tex = (RedNaviM2VTexture *)att.texture;
-        RedNaviM2VTexture *res = colors[i].resolve_texture ? (id)att.resolveTexture : nil;
-        IOSurfaceRef surface = tex.iosurface, resolve = res.iosurface;
-        if (!surface && !resolve) continue;
-        [enc rnSetColorSurface:surface resolveSurface:resolve atIndex:i];
-        MTLStoreAction store = att.storeAction;
+    for (unsigned i = 0; i < writeCount; i++) {
+        IOSurfaceRef surface = writes[i].color, resolve = writes[i].resolve;
+        MTLStoreAction store = writes[i].store;
         BOOL both = store == MTLStoreActionStoreAndMultisampleResolve || store == MTLStoreActionUnknown;
         if (surface) [_frame writeSurface:surface store:both || store == MTLStoreActionStore];
         if (resolve) [_frame writeSurface:resolve store:both || store == MTLStoreActionMultisampleResolve];
@@ -715,7 +725,7 @@ static void rnAppendHandler(MTLCommandBufferHandler __strong *first,
     if (_finalPass) { [self recordFailure:@"blit after final display pass"]; return nil; }
     if (![self rnMaterializeOutput]) return nil;
 #endif
-    if (self.error || _committed) return nil;
+    if (![self rnCanEncode]) return nil;
     if (rn_m2v_blit_begin(_handle, g_err, sizeof(g_err))) { [self recordFailure:@(g_err)]; return nil; }
     RedNaviM2VBlitEncoder *enc = [RedNaviM2VBlitEncoder new];
     enc.commands = self;

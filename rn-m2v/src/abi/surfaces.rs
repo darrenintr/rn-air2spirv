@@ -3,7 +3,7 @@
 //! the unlock seed. No scanout ownership or display connection is involved.
 
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub type ReadSeed = extern "C" fn(*mut c_void) -> u32;
 pub(super) const DEFAULT_LIMIT: u64 = 256 << 20;
@@ -57,6 +57,7 @@ pub(super) struct Mirror {
     _block: Block,
     host: Buffer,
     history: Mutex<handoff::History>,
+    may_be_pending: AtomicBool,
     _reservation: Reservation,
     id: u32,
     read: ReadSeed,
@@ -118,6 +119,7 @@ impl Mirror {
                     .new_buffer(host.id, span.start, len, None)
                     .map_err(|_| Unavailable)?,
                 history: Mutex::new(handoff::History::default()),
+                may_be_pending: AtomicBool::new(false),
                 _reservation: reservation,
                 id,
                 read,
@@ -459,6 +461,12 @@ impl Surfaces {
             let mut wait = None;
             for a in &self.list {
                 let m = a.import.mirror.as_ref().unwrap();
+                // SUBMIT excludes new writers until commit. A fresh plane
+                // or a completed publication cannot require a fence wait.
+                // prepare still checks the full history independently.
+                if !m.may_be_pending.load(Ordering::Acquire) {
+                    continue;
+                }
                 let h = m.history.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(prev) = &h.latest {
                     if !handoff::may_chain(
@@ -649,6 +657,9 @@ impl Surfaces {
         for a in writes() {
             let mirror = a.import.mirror.as_ref().unwrap();
             let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
+            // Install under both SUBMIT and the history lock. Failed or
+            // unpublished generations conservatively keep the check enabled.
+            mirror.may_be_pending.store(true, Ordering::Release);
             h.latest = Some(flight.clone());
             h.lost = None;
             h.local = self.local;
@@ -659,10 +670,6 @@ impl Surfaces {
             h.baseline = None;
         }
         Ok(())
-    }
-
-    pub(super) fn succeeded(&self) -> bool {
-        self.flight.as_ref().is_none_or(|f| f.succeeded())
     }
 
     // prepare cloned the command buffer whose status the caller checked.
@@ -828,6 +835,27 @@ fn published(seen: &AtomicU64, before: u32, after: u32) {
     );
 }
 
+// Check completion before taking any history lock. Only the same flight
+// under that lock may clear the hint, even if a generation number repeats.
+struct Publication<'a, T>(&'a Arc<T>);
+
+impl<'a, T> Publication<'a, T> {
+    fn checked(
+        local: bool,
+        flight: Option<&'a Arc<T>>,
+        succeeded: impl FnOnce(&T) -> bool,
+    ) -> Option<Self> {
+        let flight = flight?;
+        (!local && succeeded(flight)).then_some(Self(flight))
+    }
+
+    fn settle(&self, latest: &Option<Arc<T>>, may_be_pending: &AtomicBool) {
+        if latest.as_ref().is_some_and(|f| Arc::ptr_eq(f, self.0)) {
+            may_be_pending.store(false, Ordering::Release);
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_m2v_command_surface_published(
     command: *const CommandHandle,
@@ -838,22 +866,25 @@ pub unsafe extern "C" fn rn_m2v_command_surface_published(
     let Some(command) = command.as_ref() else {
         return;
     };
-    if command.surfaces.local || !command.surfaces.succeeded() {
+    let Some(writer) = Publication::checked(
+        command.surfaces.local,
+        command.surfaces.flight.as_ref(),
+        handoff::Flight::succeeded,
+    ) else {
         return;
-    }
+    };
     for a in &command.surfaces.list {
         if let Some(mirror) = &a.import.mirror {
             if a.usage.needs_sync(command.surfaces.render_may_write) && mirror.id == id {
-                if let Some(f) = &command.surfaces.flight {
-                    let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
-                    published(&mirror.seen, before, after);
-                    h.confirm(
-                        f.generation,
-                        before,
-                        after,
-                        mirror.seen.load(Ordering::Acquire),
-                    );
-                }
+                let mut h = mirror.history.lock().unwrap_or_else(|e| e.into_inner());
+                published(&mirror.seen, before, after);
+                h.confirm(
+                    writer.0.generation,
+                    before,
+                    after,
+                    mirror.seen.load(Ordering::Acquire),
+                );
+                writer.settle(&h.latest, &mirror.may_be_pending);
             }
         }
     }
@@ -862,6 +893,31 @@ pub unsafe extern "C" fn rn_m2v_command_surface_published(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_publication_cannot_clear_a_distinct_writer_with_the_same_generation() {
+        let pending = AtomicBool::new(true);
+        let first = Arc::new(7u64);
+        let second = Arc::new(7u64);
+        let late = Publication::checked(false, Some(&first), |_| true).unwrap();
+        late.settle(&None, &pending);
+        assert!(pending.load(Ordering::Acquire));
+        let latest = Some(second.clone());
+        late.settle(&latest, &pending);
+        assert!(pending.load(Ordering::Acquire));
+        let current = Publication::checked(false, Some(&second), |_| true).unwrap();
+        current.settle(&latest, &pending);
+        assert!(!pending.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&second), 2);
+    }
+
+    #[test]
+    fn failed_local_or_missing_flights_cannot_publish() {
+        let flight = Arc::new(false);
+        assert!(Publication::checked(false, Some(&flight), |ok| *ok).is_none());
+        assert!(Publication::checked(true, Some(&flight), |_| panic!()).is_none());
+        assert!(Publication::<bool>::checked(false, None, |_| panic!()).is_none());
+    }
 
     #[test]
     fn only_implicit_or_exact_target_dimensions_pass_one_layout_check() {
