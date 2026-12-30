@@ -99,6 +99,9 @@ static void reportPacing(RedNaviM2VQueue *queue, const rn_m2v_command *command) 
 #endif
 
 static _Thread_local char g_err[512];
+// A drawable may synchronously wait for its own command on this thread.
+// Scope the exception to that exact buffer, never an entire queue.
+static _Thread_local const void *rnPublishingCommand;
 
 @implementation RNM2VEvent {
     uint64_t _traceID;
@@ -884,13 +887,16 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
 #endif
     if (self.error || _localHandoff) [_frame discard];
     else {
+        const void *previous = rnPublishingCommand;
         @try {
+            rnPublishingCommand = (__bridge const void *)self;
             // A drawable can reenter us while presenting. A successful return
             // must not clear an error recorded by that callback.
             NSError *publication = [_frame publishAfterCompletionForCommand:_handle];
             if (publication) [self rnRecordError:publication];
         }
         @catch (NSException *exception) { [self recordFailure:exception.reason ?: @"drawable presentation failed"]; }
+        @finally { rnPublishingCommand = previous; }
     }
 #ifdef RN_M2V_DCN_TARGETS
     if (_displayOutput) { [_displayOutput cancel]; _displayOutput = nil; }
@@ -1030,6 +1036,9 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
         }
         group = *slot;
     }
+    // GPU retirement and all surface unlocks precede drawable presentation.
+    // This callback must return before _published or _completed can be left.
+    if (rnPublishingCommand == (__bridge const void *)self) return;
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
 - (void)waitUntilScheduled { [self rnWaitForPoint:RNWaitScheduled]; }

@@ -137,8 +137,14 @@ static void checkSurfacePitch(id<MTLDevice> device, NSUInteger w, NSUInteger h, 
         for (NSUInteger x=0;x<w;x++)
             REQUIRE(((uint32_t *)((uint8_t *)buf.contents+y*linear))[x]==(0xff000000u | (uint32_t)(y*w+x)));
     d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;
-    id<MTLTexture> dst=[device newTextureWithDescriptor:d iosurface:s plane:0];
-    REQUIRE(dst);
+    // Re-import through a lookup wrapper, then drop the caller's reference
+    // before encoding and publishing through the cached import.
+    IOSurfaceRef alias=IOSurfaceLookup(IOSurfaceGetID(s));
+    REQUIRE(alias);
+    id<MTLTexture> dst=[device newTextureWithDescriptor:d iosurface:alias plane:0];
+    REQUIRE(dst && dst.iosurface==alias);
+    CFRelease(alias);
+    REQUIRE(IOSurfaceGetID(dst.iosurface)==IOSurfaceGetID(s));
     MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture=dst;
     pass.colorAttachments[0].loadAction=MTLLoadActionClear;

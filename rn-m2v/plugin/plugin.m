@@ -2617,6 +2617,9 @@ static dispatch_data_t rn_map_system_library(NSString *path) {
     }
     RedNaviM2VTexture *out = [RedNaviM2VTexture new];
     rn_populate_texture(out, self, tex, desc);
+    // The runtime cache holds the first wrapper for this ID and address.
+    // A cache hit can release the new import reference immediately.
+    out.deallocGuard = (__bridge id)surface;
     out.iosurface = surface;
     out.iosurfacePlane = plane;
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN) && defined(RN_M2V_STARDESK_UID) && RN_M2V_STARDESK_UID >= 501

@@ -559,9 +559,15 @@ int main(void) {
         [c rnWriteSurface:surface store:YES];
         TestDrawable *d = [TestDrawable new], *t = [TestDrawable new], *min = [TestDrawable new];
         __weak id<MTLCommandBuffer> presenting = (id)c;
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+        dispatch_semaphore_t resume = dispatch_semaphore_create(0);
         d.onPresent = ^{
             [presenting waitUntilScheduled]; // reentrant on the publication lane
             CHECK(IOSurfaceGetSeed(surface) != seed);
+            [presenting waitUntilCompleted];
+            CHECK([(TestCommand *)presenting commitAndWaitUntilSubmitted]);
+            dispatch_semaphore_signal(entered);
+            CHECK(!dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
         };
         id<MTLCommandBuffer> cb = (id)c;
         [cb presentDrawable:(id)d];
@@ -586,6 +592,10 @@ int main(void) {
         CHECK(cb.status == MTLCommandBufferStatusScheduled && !d.mode && IOSurfaceGetSeed(surface) == seed);
         CHECK(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_MSEC)));
         dispatch_semaphore_signal(c.fence);
+        CHECK(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
+        // The outside waiter still needs the full publication, including presentation.
+        CHECK(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_MSEC)));
+        dispatch_semaphore_signal(resume);
         CHECK(!dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)));
         CHECK(IOSurfaceGetSeed(surface) == seed + 1 && d.mode == 1);
         CHECK([c commitAndWaitUntilSubmitted] == YES);
