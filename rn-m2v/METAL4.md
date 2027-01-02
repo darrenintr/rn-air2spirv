@@ -7,7 +7,7 @@
 | 外置適配層 | `Helemen7/rn-air2spirv` 的 `translator(darren)`，0.0.54，`ec8432350cc91ea351e1e028d99460e089de388f` |
 | 開發分支 | `codex/rn33-metal4`，只修改 `rn-m2v/` |
 | 配套主庫，只供參照 | `darrenintr/RedNavi_navi33@4f980f6dae8f58d52b478f7bcbb07815edea819a` |
-| 轉譯器與 runtime | `steelbrain/metal2vulkan@dd023e0effed020921639f3ac2a0729971b63fd1` |
+| 原始測試所用的轉譯器與 runtime | `steelbrain/metal2vulkan@dd023e0effed020921639f3ac2a0729971b63fd1` |
 | 目標 | RX 7600、Navi 33、`1002:7480`、GC 11.0.2。保留 RX 7800 XT 的原有路徑 |
 
 ## 先在主機重現
@@ -20,7 +20,7 @@ bash tools/test-metal4.sh
 
 - 預設跑核心邊界、固定種子差異測試、並行退休、CPU 成本比較與 ASan／UBSan。若有 Clang，再把 `shaders/copy_word.ll` 編譯成主機機器碼做比對。缺少 Clang 時仍有獨立的 C 參考輸出。
 - `RN_M2V_TSAN=1` 另用 ThreadSanitizer 跑配置器、名稱和表格壓力測試。`CC` 選 C 編譯器，`CLANG` 選能讀 LLVM IR 的編譯器。`--portable` 讓 Mac 只走可攜分支。
-- 若要在 Linux 重跑全部離線轉譯，指定一份**另外存放**、固定在上述 SHA、沒有未追蹤或忽略檔案的上游 Git 根目錄。另需 Rust、Cargo 相依快取、`timeout`、`prlimit` 和選用的 `spirv-val`。例如在有這些工具的 shell 執行下列命令。
+- 若要在 Linux 重跑全部離線轉譯，先用 `python3 -I tools/upstream.py pin` 讀取目前 `Cargo.toml` 指定的完整 SHA。指定一份**另外存放**、固定在該 SHA、沒有未追蹤或忽略檔案的上游 Git 根目錄。另需 Rust、Cargo 相依快取、`timeout`、`prlimit` 和選用的 `spirv-val`。例如在有這些工具的 shell 執行下列命令。
 
 ```bash
 RN_M2V_TSAN=1 CLANG=clang \

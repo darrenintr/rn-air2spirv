@@ -50,6 +50,7 @@ static BOOL rnEligibleTarget(RedNaviM2VTexture *tex, const rn_m2v_render_color_p
 @property(nonatomic) struct rn_target_ticket ticket;
 @property(nonatomic) rn_m2v_texture *texture;
 @property(nonatomic) BOOL submitted;
+@property(nonatomic) rn_m2v_buffer *reference, *bins;
 // Only standard Metal passes keep a host image and may grow a later pass.
 @property(nonatomic,strong) RedNaviM2VTexture *original;
 @property(nonatomic) rn_m2v_buffer *buffer;
@@ -67,10 +68,14 @@ static BOOL rnEligibleTarget(RedNaviM2VTexture *tex, const rn_m2v_render_color_p
     rn_m2v_buffer *_staging;
     rn_m2v_queue *_repair;
     BOOL _quarantined;
+#ifdef RN_M2V_DAMAGE
+    rn_m2v_buffer *_counts[RN_TARGET_MAX_SLOTS];
+    unsigned _cooldown;
+#endif
 }
-- (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native;
+- (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native compare:(BOOL)compare;
 - (void)cancel:(struct rn_target_ticket)ticket uncertain:(BOOL)uncertain;
-- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)surface seed:(uint32_t)seed native:(BOOL)native snapshot:(BOOL)snapshot;
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)surface seed:(uint32_t)seed native:(BOOL)native snapshot:(BOOL)snapshot counts:(const uint32_t *)counts;
 @end
 
 void RNM2VEnableTargets(id device) {
@@ -84,6 +89,9 @@ void RNM2VEnableTargets(id device) {
     for (unsigned i=0;i<RN_TARGET_MAX_SLOTS;i++) {
         rn_m2v_texture_release(_textures[i]);
         rn_m2v_buffer_release(_buffers[i]);
+#ifdef RN_M2V_DAMAGE
+        rn_m2v_buffer_release(_counts[i]);
+#endif
     }
     rn_m2v_buffer_release(_staging);
     rn_m2v_queue_release(_repair);
@@ -123,12 +131,23 @@ void RNM2VEnableTargets(id device) {
     _quarantined = NO;
     return YES;
 }
-- (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native {
+- (RNM2VOutputLease *)acquire:(RedNaviM2VTexture *)texture device:(rn_m2v_device *)device native:(BOOL)native compare:(BOOL)compare {
     @synchronized (self) {
         if (![self prepare:device native:native]) { RN_DCN_COUNT(rnPoolDenied); return nil; }
         IOSurfaceRef surface = texture.iosurface;
         struct rn_target_ticket ticket = {};
-        int granted = _count > 3 ? rn_target_begin_wide(_link,IOSurfaceGetID(surface),_va,&ticket)
+        // Do not add work to direct renders. During large motion probe just
+        // once per sixteen snapshots. Untested frames always present normally.
+#ifdef RN_M2V_DAMAGE
+        unsigned reference = RN_TARGET_MAX_SLOTS;
+        BOOL measure = compare && native && _count == RN_TARGET_MAX_SLOTS && !_cooldown;
+        if (compare && _cooldown) --_cooldown;
+        int granted = measure ? rn_target_begin_compare(_link,IOSurfaceGetID(surface),_va,&ticket,&reference)
+                    : _count > 3 ?
+#else
+        int granted = _count > 3 ?
+#endif
+                    rn_target_begin_wide(_link,IOSurfaceGetID(surface),_va,&ticket)
                     : native ? rn_target_begin_native(_link,IOSurfaceGetID(surface),_va,&ticket)
                              : rn_target_begin(_link,IOSurfaceGetID(surface),_va,&ticket);
         if (!granted || ticket.slot >= _count) return nil;
@@ -139,6 +158,20 @@ void RNM2VEnableTargets(id device) {
         if (native) {
             output.original = texture;
             output.buffer = _buffers[ticket.slot];
+#ifdef RN_M2V_DAMAGE
+            if (reference < _count && reference != ticket.slot) {
+                char detail[128] = {};
+                rn_m2v_buffer **bins = &_counts[ticket.slot];
+                const size_t bytes = 120 * 135 * sizeof(uint32_t);
+                if (!*bins) rn_m2v_buffer_new(device,bytes,bins,detail,sizeof(detail));
+                void *data = *bins ? rn_m2v_buffer_contents(*bins) : NULL;
+                if (data) {
+                    memset(data,0,bytes);
+                    output.bins = *bins;
+                    output.reference = _buffers[reference];
+                }
+            }
+#endif
         }
         output.pool = self;
         output.ticket = ticket;
@@ -152,9 +185,31 @@ void RNM2VEnableTargets(id device) {
         if (uncertain || !rn_target_finish(_link,ticket,0,0)) _quarantined = YES;
     }
 }
-- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)s seed:(uint32_t)seed native:(BOOL)native snapshot:(BOOL)snapshot {
+- (BOOL)finish:(struct rn_target_ticket)ticket surface:(IOSurfaceRef)s seed:(uint32_t)seed native:(BOOL)native snapshot:(BOOL)snapshot counts:(const uint32_t *)counts {
     @synchronized (self) {
-        if (!_quarantined && rn_target_finish(_link,ticket,seed,1)) {
+        // Publication runs after the existing GPU fence. A partial report,
+        // rejected pipeline or non-snapshot never certifies equality.
+        BOOL sent = NO;
+#ifdef RN_M2V_DAMAGE
+        if (!_quarantined && counts && native && snapshot) {
+            unsigned changed = 0;
+            for (unsigned i = 0; i < 120 * 135; ++i) {
+                const unsigned n = counts[i] - 1u;
+                if (n > 128u || (changed += n) > RN_TARGET_DAMAGE_LIMIT) {
+                    changed = RN_TARGET_DAMAGE_LIMIT + 1u;
+                    break;
+                }
+            }
+            if (changed <= RN_TARGET_DAMAGE_LIMIT)
+                sent = rn_target_finish_compared(_link,ticket,seed,changed);
+            else {
+                _cooldown = 15;
+                sent = rn_target_finish(_link,ticket,seed,1);
+            }
+        } else
+#endif
+        if (!_quarantined) sent = rn_target_finish(_link,ticket,seed,1);
+        if (sent) {
             if (snapshot) RN_DCN_COUNT(rnSnapshotReady);
             return YES;
         }
@@ -195,7 +250,8 @@ void RNM2VEnableTargets(id device) {
 @implementation RNM2VOutputLease
 - (BOOL)publish:(IOSurfaceRef)surface seed:(uint32_t)seed {
     if (!_ticket.token || surface != (__bridge IOSurfaceRef)_surfaceObject) return NO;
-    BOOL ok = [_pool finish:_ticket surface:surface seed:seed native:(_original != nil) snapshot:_snapshot];
+    BOOL ok = [_pool finish:_ticket surface:surface seed:seed native:(_original != nil) snapshot:_snapshot
+                     counts:_bins ? rn_m2v_buffer_contents(_bins) : NULL];
     _ticket.token = 0;
     return ok;
 }

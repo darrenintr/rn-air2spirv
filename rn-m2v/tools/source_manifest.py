@@ -23,7 +23,9 @@ def snapshot(video_root):
                      "RedNaviVideo/rn_video_layout.h", "RedNaviVideo/rn_video_shared_surface.h",
                      "RedNaviVideo/rn_video_xfer_profile.h", "prebuilt/vcn-macos-x86_64/SHA256SUMS"):
             files["RedNavi/" + name] = Path(video_root) / name
-        for name in ("RedNaviDisplay/rn_target_transport.c", "RedNaviDisplay/rn_target_transport.h",
+        for name in ("RedNaviVideo/rn_cm_video_packet.h",
+                     "RedNaviMTL/rn_game_app.h", "RedNaviMTL/rn_game_controls.h",
+                     "RedNaviDisplay/rn_target_transport.c", "RedNaviDisplay/rn_target_transport.h",
                      "RedNavi/rn_drm_uapi.h"):
             path = Path(video_root) / name
             if path.is_file():
@@ -33,9 +35,12 @@ def snapshot(video_root):
         if streaming:
             for name in ("tools/rn_build_vt_stream_encoder.sh", "RedNaviVideo/rn_vt_stream_encoder.m"):
                 files["RedNavi/" + name] = Path(video_root) / name
+        if native or os.getenv("RN_M2V_GVA") == "1":
+            name = "RedNaviVideo/rn_vt_accelerator.h"
+            files["RedNavi/" + name] = Path(video_root) / name
         if native:
             for name in ("tools/rn_compile_vt_encoder.sh", "RedNaviVideo/rn_vt_encoder.m",
-                         "RedNaviVideo/Encoder-Info.plist"):
+                         "RedNaviVideo/Encoder-Info.plist", "RedNaviVideo/rn_vt_cbr.h"):
                 files["RedNavi/" + name] = Path(video_root) / name
         if streaming or native:
             for name in ("RedNaviVideo/rn_vk_video_encode.c", "RedNaviVideo/rn_vk_video_encode.h",

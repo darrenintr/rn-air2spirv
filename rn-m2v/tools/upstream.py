@@ -92,10 +92,14 @@ def publish(files):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare', 'check', 'trial', 'apply', 'restore'])
+    parser.add_argument('action', choices=['pin', 'prepare', 'check', 'trial', 'apply', 'restore'])
     parser.add_argument('target', nargs='?', help='full commit SHA, or previous-* directory for restore')
     parser.add_argument('--source', type=Path, default=ROOT.parent / 'metal2vulkan')
     args = parser.parse_args()
+    if args.action == 'pin':
+        require(not args.target, 'pin reads the current manifest')
+        print(pin((ROOT / 'Cargo.toml').read_text()))
+        return
     STORE.mkdir(exist_ok=True)
     lock = (STORE / 'intake.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -140,8 +144,14 @@ def main():
         if args.action != 'restore':
             metadata(trial, locked=False)
         verify_graph(trial, rev)
+        # Keep reports by revision, but let the trial's TemporaryDirectory
+        # reclaim its own Cargo cache. Never prune another build's target.
+        reports = ROOT / 'target' / 'trials' / rev
+        reports.mkdir(parents=True, exist_ok=True)
+        target = reports if os.getenv('RN_M2V_KEEP_TEST_ARTIFACTS') == '1' else trial / 'target'
         subprocess.run(['bash', 'tools/check.sh'], cwd=trial, check=True,
-                       env={**os.environ, 'CARGO_TARGET_DIR': str(ROOT / 'target' / 'trials' / rev)})
+                       env={**os.environ, 'CARGO_TARGET_DIR': str(target),
+                            'RN_M2V_REPORT_DIR': str(reports)})
         verify_tree(STORE / rev, rev)
         candidate['Cargo.lock'] = (trial / 'Cargo.lock').read_bytes()
         require(all((ROOT / name).read_bytes() == original[name] for name in FILES),

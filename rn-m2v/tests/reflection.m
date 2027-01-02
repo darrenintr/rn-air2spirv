@@ -13,6 +13,7 @@ static id<MTLLibrary> library(id<MTLDevice> dev,NSString *dir,NSString *name) {
 }
 int main(int argc,char **argv) {
     @autoreleasepool {
+        if (argc > 1 && !strcmp(argv[argc-1], "--disable-gpu")) --argc;
         CHECK(argc==3 && [[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:NULL]);
         CHECK(!NSClassFromString(@"RedNaviMTLDevice"));
         id<MTLDevice> device=[NSClassFromString(@"RedNaviM2VDevice") new];

@@ -37,8 +37,9 @@ impl X420Layout {
         (y.end <= uv.start).then_some([y, uv])
     }
 
-    // The larger size limit applies only to the compositor's large x420
-    // sources. Ordinary client surfaces keep their original policy.
+    // A padded UHD wallpaper can be smaller than the original 32 MiB
+    // threshold. Keep tightly packed frames and smaller video surfaces
+    // on the shared path. spans() validates both planes before allocation.
     pub(super) fn admit(
         &self,
         len: u64,
@@ -47,8 +48,12 @@ impl X420Layout {
         pitch: u64,
         desc: &TextureDescriptor,
     ) -> Option<[Range<u64>; 2]> {
+        let padded_uhd = (self.width, self.height) == (3840, 2160)
+            && self.offsets[0] != 0
+            && self.pitches.iter().all(|&p| p > 2 * u64::from(self.width));
         if limit != surfaces::COMPOSITOR_LIMIT
-            || !(32 << 20..=64 << 20).contains(&len)
+            || len > 64 << 20
+            || (len < 32 << 20 && !padded_uhd)
             || desc.texture_type != TextureType::Type2D
             || desc.depth != 1
             || desc.array_length != 1
@@ -160,6 +165,64 @@ mod tests {
             assert_eq!(y, 822_720..(822_720 + 3523 * 11_584 + 11_264));
             assert_eq!(uv, 42_919_040..(42_919_040 + 1761 * 11_584 + 11_264));
             assert!(y.end < uv.start && uv.end < SIZE);
+        }
+    }
+
+    #[test]
+    fn padded_uhd_below_32_mib_keeps_plane_and_compositor_checks() {
+        let uhd = X420Layout {
+            offsets: [568_256, 18_696_320],
+            pitches: [8_000; 2],
+            width: 3840,
+            height: 2160,
+        };
+        let size = 27_622_144;
+        let limit = surfaces::COMPOSITOR_LIMIT;
+        for i in [0, 1] {
+            let mut desc = view(i);
+            desc.width = uhd.width >> i;
+            desc.height = uhd.height >> i;
+            let check = |layout: X420Layout, len, budget, d: &TextureDescriptor| {
+                layout.admit(len, budget, layout.offsets[i], layout.pitches[i], d)
+            };
+            for len in [size, (size + 4095) & !4095] {
+                assert_eq!(
+                    check(uhd, len, limit, &desc),
+                    Some([568_256..17_847_936, 18_696_320..27_336_000])
+                );
+            }
+            assert!(check(uhd, size, surfaces::DEFAULT_LIMIT, &desc).is_none());
+            assert!(check(uhd, 27_335_999, limit, &desc).is_none());
+            for other in [
+                X420Layout {
+                    pitches: [7680; 2],
+                    ..uhd
+                },
+                X420Layout {
+                    offsets: [0, uhd.offsets[1]],
+                    ..uhd
+                },
+                X420Layout {
+                    offsets: [uhd.offsets[0], 17_847_932],
+                    ..uhd
+                },
+            ] {
+                assert!(check(other, size, limit, &desc).is_none());
+            }
+            let smaller = X420Layout {
+                width: 1920,
+                height: 1080,
+                ..uhd
+            };
+            let mut small = desc;
+            small.width = smaller.width >> i;
+            small.height = smaller.height >> i;
+            assert!(check(smaller, size, limit, &small).is_none());
+            assert!(uhd
+                .admit(size, limit, uhd.offsets[i], 7680, &desc)
+                .is_none());
+            desc.usage |= TextureUsage::SHADER_WRITE;
+            assert!(check(uhd, size, limit, &desc).is_none());
         }
     }
 

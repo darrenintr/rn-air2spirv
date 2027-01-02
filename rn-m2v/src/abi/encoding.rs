@@ -531,6 +531,10 @@ pub unsafe extern "C" fn rn_m2v_blit_begin(
     let Some(commands) = commands.as_mut() else {
         return fail(err, errlen, "command buffer is null");
     };
+    #[cfg(feature = "corner-aa")]
+    {
+        commands.surfaces.explicit_blit = true;
+    }
     match commands.commands.blit_command_encoder() {
         Ok(encoder) => {
             commands.blit = Some(encoder);

@@ -13,5 +13,5 @@ done
 clang -fobjc-arc -fobjc-arc-exceptions -O2 -Wall -Werror -Wno-deprecated-declarations -framework Foundation -framework Metal tests/reflection.m -o "$work/reflection/test"
 shift
 for bundle in "$@"; do
-    "$work/reflection/test" "$bundle" "$work/reflection"
+    "$work/reflection/test" "$bundle" "$work/reflection" --disable-gpu
 done

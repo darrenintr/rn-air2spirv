@@ -66,6 +66,10 @@ impl Flight {
 pub(super) struct History {
     pub latest: Option<Arc<Flight>>,
     pub baseline: Option<u32>,
+    // This writer also updated the private raw image. Conditional stores
+    // still require its *confirmed* publication and a matching live seed.
+    #[cfg(feature = "corner-aa")]
+    pub captured: bool,
     pub local: bool,
     // This generation was rendered outside the cached device image. Its
     // only authoritative imported bytes are on the host after retirement.

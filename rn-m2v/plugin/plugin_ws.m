@@ -17,6 +17,10 @@
 #include <os/log.h>
 #ifdef RN_M2V_DESKTOP
 #include "game_client.h"
+#ifdef RN_M2V_GAME_APPS
+#include "rn_game_app.h"
+#include "rn_game_controls.h"
+#endif
 #import <IOKit/IOKitLib.h>
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
@@ -51,13 +55,11 @@ static BOOL excluded(NSString *path, NSString *entry) {
     }
     return NO;
 }
-#endif
 
-#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN)
-#include "video_client.h"
+#include "global_client.h"
 #include <crt_externs.h>
 
-static const char *videoExecutable(void) {
+static const char *clientExecutable(void) {
     static char path[PATH_MAX];
     static const char *name;
     static dispatch_once_t once;
@@ -70,68 +72,154 @@ static const char *videoExecutable(void) {
     return name;
 }
 
-static BOOL videoAllowed(const char *name);
+static RNAppOptions appOptions(void) {
+    static RNAppOptions options;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        options = rn_app_options(*_NSGetArgc(), *_NSGetArgv());
+    });
+    return options;
+}
 
+static BOOL gateTwo(io_service_t port) {
+    if (!port || !IOObjectConformsTo(port, "RedNaviAccel2")) return NO;
+    id gate = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("RedNaviMetalGate"), NULL, 0));
+    return [gate isKindOfClass:NSNumber.class] && [gate isEqualToNumber:@2];
+}
+
+// Class discovery and direct decoder registration have no supplied port.
+// Revalidate the actual port again when Metal creates the device.
+static BOOL currentGateTwo(void) {
+    io_service_t port = IOServiceGetMatchingService(0, IOServiceMatching("RedNaviAccel2"));
+    if (!port) return NO;
+    BOOL allowed = gateTwo(port);
+    IOObjectRelease(port);
+    return allowed;
+}
+
+static BOOL nativePlayer(void);
+
+static BOOL ordinaryApp(void) {
+    const char *name = clientExecutable();
+    if (!rn_ordinary_client(name, getuid(), geteuid(), getgid(), getegid(), issetugid()) ||
+        !appOptions().metal) return NO;
+    if (!strcmp(name, "RobloxPlayer")) return nativePlayer();
+#ifdef RN_M2V_GAME_APPS
+    if (rn_native_game_name() && !rn_game_clear("/Users/Shared/rednavi-games-off")) return NO;
+#endif
+    if (rn_chrome_helper(name)) {
+        struct stat st;
+        if (!appOptions().gpu || !lstat("/Users/Shared/rednavi-chrome-off", &st) || errno != ENOENT)
+            return NO;
+    }
+    return YES;
+}
+
+#ifdef RN_M2V_VCN
 static void videoDiagnostic(const char *stage) {
     if (getenv("RN_M2V_DIAGNOSTICS")) fprintf(stderr, "rn-m2v video: %s\n", stage);
 }
 
-static BOOL chromeVideoClient(void) {
-    static BOOL client;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *name = videoExecutable();
-        if (!rn_chrome_gpu(name, *_NSGetArgc(), *_NSGetArgv())) return;
-        char path[PATH_MAX];
-        uint32_t size = sizeof path;
-        if (_NSGetExecutablePath(path, &size) ||
-            !strstr(path, "/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/") ||
-            !strstr(path, "/Helpers/Google Chrome Helper")) return;
-        struct stat st;
-        if (!lstat("/Users/Shared/rednavi-chrome-off", &st) || errno != ENOENT) return;
-        // Snapshot process-level controls before exposing a class to Metal.
-        // A denied client must never get an uninitialized MTLIOAccelDevice.
-        @autoreleasepool {
-            client = videoAllowed(name);
-            videoDiagnostic(client ? "eligible helper" : "disabled by process controls");
-        }
-    });
-    return client;
-}
-
-// macOS lets Chrome's GPU helper check control file metadata but may deny
-// reading the list. The signed build carries a single eligibility decision.
-// If the original file changes, require a fresh decision. A missing switch
-// is different from a switch whose status the process cannot determine.
-#ifndef RN_VIDEO_DENY
-#define RN_VIDEO_DENY {0}
-#define RN_VIDEO_ON {0}
-#endif
-static BOOL unchangedPolicy(const char *path, RNVideoDecision v) {
+// Dedicated services also require their signed group decision. A change
+// invalidates that decision even if the generic policy still allows them.
+static inline BOOL __attribute__((unused)) unchangedPolicy(const char *path, RNVideoDecision v) {
     struct stat dir, st;
     if (lstat(path, &st)) return errno == ENOENT && !v.ino;
     return !lstat("/Users/Shared", &dir) && rn_policy_matches(v, &dir, &st);
 }
 
-static BOOL videoAllowed(const char *name) {
-    if (!name || getenv("RN_VIDEO_DISABLE") || getenv("RN_VT_BRIDGE_DISABLE")) return NO;
+#if defined(RN_M2V_GVA_UID) && RN_M2V_GVA_UID >= 501
+#include "gva_client.h"
+#include "rn_vt_accelerator.h"
+#include "native_encoder_client.h"
+#include <libproc.h>
+
+// Never admit an unrelated binary by the service's basename. Verify the
+// running executable on the read-only system volume, as well as the signed
+// build's user and control-file snapshot. No VT registration in the service.
+static BOOL gvaService(void) {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    struct stat st;
+    return proc_pidpath(getpid(), path, sizeof(path)) > 0 && !strcmp(path, RN_VT_SERVICE) &&
+           !lstat(path, &st) && S_ISREG(st.st_mode) && !st.st_uid && !(st.st_mode & 022);
+}
+
+static BOOL gvaControls(void) {
+    if (!rn_gva_owner(getuid(), geteuid(), RN_M2V_GVA_UID, getgid(), getegid()) ||
+        issetugid() || !rn_gva_enabled()) return NO;
+    const char *stops[] = {"/Users/Shared/rednavi-off", "/Users/Shared/rednavi-vt-encoder-off",
+                           "/Users/Shared/rednavi-gva-off"};
+    struct stat st;
+    for (unsigned i = 0; i < sizeof(stops)/sizeof(*stops); ++i)
+        if (!lstat(stops[i], &st) || errno != ENOENT) return NO;
+    return unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_GVA_DENY) &&
+           unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_GVA_ON);
+}
+
+// Metal caches its device list for the life of the process. Decide at
+// initial discovery, then recheck live controls before device creation.
+static BOOL gvaClient(void) {
+    static dispatch_once_t once;
+    static BOOL service, client;
+    dispatch_once(&once, ^{
+        const char *name = clientExecutable();
+        if (!name) return;
+        if (!strcmp(name, "VTEncoderXPCService")) {
+            service = gvaService();
+            if (!service || !gvaControls())
+                os_log(OS_LOG_DEFAULT, "rn-m2v: GVA service inactive, identity %d", (int)service);
+            return;
+        }
+        if (!rn_native_encoder_client(name, getuid(), geteuid(), getgid(), getegid()) ||
+            !rn_gva_opted_in("/Users/Shared/rednavi-gva-encode-on", RN_M2V_GVA_UID) ||
+            !gvaControls() || !rn_gva_request()) return;
+        NSString *app = [NSString stringWithUTF8String:name];
+        client = app && !excluded(@"/Users/Shared/rednavi-deny", app) &&
+                 !excluded(@"/Users/Shared/rednavi-on", [@"!" stringByAppendingString:app]);
+    });
+    if (!(service || client) || !gvaControls() ||
+        !rn_gva_opted_in("/Users/Shared/rednavi-gva-service-on", RN_M2V_GVA_UID)) return NO;
+    return service || rn_gva_opted_in("/Users/Shared/rednavi-gva-encode-on", RN_M2V_GVA_UID);
+}
+
+static BOOL gvaAccelerator(unsigned port) {
+    id enabled = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("RedNaviVAEncodeTest"), NULL, 0));
+    id bundle = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("IODVDBundleName"), NULL, 0));
+    return [enabled isEqual:@YES] && [bundle isEqual:@"RedNaviVADriver"];
+}
+
+// MTLIOAccelDevice defaults to BuiltIn on this PCIe desktop. VT exports
+// the accelerator's registry ID for a slotted device. Restrict the slot
+// correction to the paired RX 7600 during an admitted GVA session.
+static char gvaSlotKey;
+static BOOL gvaSlot(unsigned port, uint64_t identifier) {
+    if (!gvaAccelerator(port) || !identifier || rn_vt_paired_accelerator(true) != identifier) return NO;
+    io_registry_entry_t pci = IO_OBJECT_NULL;
+    if (IORegistryEntryGetParentEntry(port, kIOServicePlane, &pci) != KERN_SUCCESS) return NO;
+    id builtIn = CFBridgingRelease(IORegistryEntryCreateCFProperty(pci, CFSTR("built-in"), NULL, 0));
+    id tunnel = CFBridgingRelease(IORegistryEntryCreateCFProperty(pci, CFSTR("IOPCITunnelled"), NULL, 0));
+    IOObjectRelease(pci);
+    return [builtIn isKindOfClass:NSData.class] && [(NSData *)builtIn length] == 1 &&
+           *(const uint8_t *)[(NSData *)builtIn bytes] == 0 && (!tunnel || [tunnel isEqual:@NO]);
+}
+
+static MTLDeviceLocation gvaLocation(id obj, SEL cmd) {
+    Class base = objc_getClass("MTLIOAccelDevice");
+    MTLDeviceLocation (*inherited)(id, SEL) = (void *)class_getMethodImplementation(base, cmd);
+    MTLDeviceLocation location = inherited(obj, cmd);
+    if (location == MTLDeviceLocationBuiltIn && objc_getAssociatedObject(obj, &gvaSlotKey))
+        return MTLDeviceLocationSlot;
+    return location;
+}
+#endif
+
+static BOOL videoAllowed(void) {
+    if (!ordinaryApp() || !appOptions().decoder || !rn_global_controls(clientExecutable()) ||
+        getenv("RN_VIDEO_DISABLE") || getenv("RN_VT_BRIDGE_DISABLE")) return NO;
     const char *flag = getenv("RN_VT_DECODER_REGISTER");
     if (flag && !strcmp(flag, "0")) return NO;
     struct stat st;
-    if (!lstat("/Users/Shared/rednavi-off", &st) || errno != ENOENT ||
-        !lstat("/Users/Shared/rednavi-vt-decoder-off", &st) || errno != ENOENT) {
-        videoDiagnostic("video or driver disabled");
-        return NO;
-    }
-    if (!strcmp(name, "rn_vt_decoder_test"))
-        return !excluded(@"/Users/Shared/rednavi-deny", @(name)) &&
-               !excluded(@"/Users/Shared/rednavi-on", [@"!" stringByAppendingString:@(name)]);
-    if (!unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_VIDEO_DENY) ||
-        !unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_VIDEO_ON)) {
-        videoDiagnostic("shared configuration disabled, unavailable or changed");
-        return NO;
-    }
-    return YES;
+    return lstat("/Users/Shared/rednavi-vt-decoder-off", &st) && errno == ENOENT;
 }
 
 #if defined(RN_M2V_ICON_UID) && RN_M2V_ICON_UID >= 501
@@ -140,7 +228,7 @@ static BOOL videoAllowed(const char *name) {
 // stay outside this path. No display targets or video decoder registration.
 static BOOL userIconRenderer(void) {
     if (getuid() != RN_M2V_ICON_UID || geteuid() != RN_M2V_ICON_UID ||
-        strcmp(videoExecutable(), "iconservicesagent")) return NO;
+        strcmp(clientExecutable(), "iconservicesagent")) return NO;
     static const char expected[] = "/System/Library/CoreServices/iconservicesagent";
     char path[PATH_MAX];
     uint32_t size = sizeof path;
@@ -193,6 +281,31 @@ static BOOL simulatorWorker(void) {
         return NO;
     return unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_SIM_DENY) &&
            unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_SIM_ON);
+}
+#endif
+
+#if defined(RN_M2V_OPLUS_UID) && RN_M2V_OPLUS_UID >= 501
+#include "oplus_cast.h"
+
+// Odmf checks MTLCopyAllDevices during view construction, before any frame
+// or decoder exists. Admit the cast process at initial device discovery.
+static BOOL oplusCastMetal(void) {
+    static dispatch_once_t once;
+    static BOOL signedCast;
+    dispatch_once(&once, ^{
+        char path[PATH_MAX];
+        uint32_t size = sizeof path;
+        if (_NSGetExecutablePath(path, &size)) return;
+        CFStringRef spec = rn_oplus_cast_requirement(path, getuid(), geteuid(), RN_M2V_OPLUS_UID);
+        if (spec) signedCast = rn_process_satisfies_requirement(spec);
+    });
+    if (!signedCast || getuid() != RN_M2V_OPLUS_UID || geteuid() != RN_M2V_OPLUS_UID ||
+        getgid() != getegid() || issetugid() || getenv("RN_VIDEO_DISABLE")) return NO;
+    struct stat st;
+    if (!lstat("/Users/Shared/rednavi-off", &st) || errno != ENOENT ||
+        !lstat("/Users/Shared/rednavi-oplus-cast-off", &st) || errno != ENOENT) return NO;
+    return unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_OPLUS_DENY) &&
+           unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_OPLUS_ON);
 }
 #endif
 
@@ -261,8 +374,23 @@ static void registerStarDeskEncoder(void) {
 #if defined(RN_M2V_NATIVE_ENCODERS)
 #include "native_encoder_client.h"
 
+#if defined(RN_M2V_SIDECAR_UID) && RN_M2V_SIDECAR_UID >= 501
+// avconferenced cannot read the shared control lists. As with the other
+// sandboxed clients, use a signed decision scoped to this specific service.
+// Any policy change or failed metadata check invalidates the decision.
+static BOOL sidecarEncoderAllowed(const char *path, uid_t real, uid_t effective) {
+    struct stat exe;
+    if (real != RN_M2V_SIDECAR_UID || effective != real ||
+        !path || strcmp(path, "/usr/libexec/avconferenced") ||
+        lstat(path, &exe) || !S_ISREG(exe.st_mode) || exe.st_uid || (exe.st_mode & 022))
+        return NO;
+    return unchangedPolicy("/Users/Shared/rednavi-deny", (RNVideoDecision)RN_SIDECAR_DENY) &&
+           unchangedPolicy("/Users/Shared/rednavi-on", (RNVideoDecision)RN_SIDECAR_ON);
+}
+#endif
+
 static BOOL nativeEncoderAllowed(void) {
-    const char *name = videoExecutable();
+    const char *name = clientExecutable();
     if (!rn_native_encoder_client(name, getuid(), geteuid(), getgid(), getegid()) ||
         !rn_native_encoder_enabled() || issetugid()) return NO;
     struct stat st;
@@ -270,6 +398,17 @@ static BOOL nativeEncoderAllowed(void) {
                                  "/Users/Shared/rednavi-vt-native-off"};
     for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); ++i)
         if (!lstat(stops[i], &st) || errno != ENOENT) return NO;
+#if defined(RN_M2V_SIDECAR_UID) && RN_M2V_SIDECAR_UID >= 501
+    if (!strcmp(name, "avconferenced")) {
+        char path[PATH_MAX];
+        uint32_t size = sizeof(path);
+        BOOL allowed = !_NSGetExecutablePath(path, &size) &&
+                       sidecarEncoderAllowed(path, getuid(), geteuid());
+        if (!allowed)
+            os_log_error(OS_LOG_DEFAULT, "rn-m2v: conference encoder inactive, identity or controls changed");
+        return allowed;
+    }
+#endif
     NSString *client = [NSString stringWithUTF8String:name];
     return client && !excluded(@"/Users/Shared/rednavi-deny", client) &&
         !excluded(@"/Users/Shared/rednavi-on", [@"!" stringByAppendingString:client]);
@@ -283,6 +422,11 @@ static void registerNativeEncoders(NSString *resources) {
     void *lib = dlopen(provider.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     OSStatus (*start)(void) = lib ? dlsym(lib, "RedNaviVTRegisterEncoders") : NULL;
     OSStatus result = start ? start() : -12908;
+#if defined(RN_M2V_SIDECAR_UID) && RN_M2V_SIDECAR_UID >= 501
+    if (!strcmp(clientExecutable(), "avconferenced"))
+        os_log(OS_LOG_DEFAULT, "rn-m2v: conference encoder registration %{public}d, provider loaded %{public}d",
+               (int)result, (int)(lib != NULL));
+#endif
     if (getenv("RN_M2V_DIAGNOSTICS"))
         fprintf(stderr, "rn-m2v native encoder registration %d\n", (int)result);
 }
@@ -304,14 +448,14 @@ static void prepareNativeEncoders(void) {
 // The standalone VT test can register the decoders explicitly without a
 // Metal device. The module owns process-lifetime VideoToolbox callbacks.
 __attribute__((visibility("default"))) uint32_t RedNaviVTRegisterDecoders(void) {
-    const char *name = videoExecutable();
-    if (!name || (!chromeVideoClient() &&
-        (strcmp(name, "rn_vt_decoder_test") || !videoAllowed(name)))) return 0;
+    @autoreleasepool {
+        if (!videoAllowed() || !currentGateTwo()) return 0;
+    }
     static dispatch_once_t once;
     static uint32_t mask;
     dispatch_once(&once, ^{
         Dl_info image = {0};
-        if (!dladdr((const void *)videoExecutable, &image) || !image.dli_fname || image.dli_fname[0] != '/') return;
+        if (!dladdr((const void *)clientExecutable, &image) || !image.dli_fname || image.dli_fname[0] != '/') return;
         videoDiagnostic("opening decoder module");
         NSString *dir = [@(image.dli_fname) stringByDeletingLastPathComponent];
         NSString *module = [dir stringByAppendingPathComponent:@"librn_vcn.dylib"];
@@ -329,14 +473,18 @@ __attribute__((visibility("default"))) uint32_t RedNaviVTRegisterDecoders(void) 
 }
 
 static void scheduleVideoRegistration(void) {
-    if (!chromeVideoClient()) return;
+    if (!videoAllowed()) return;
     // VT enumerates Metal drivers during its own registry initialization.
     // Never enter VT from this loader callback or wait for that queue here.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @autoreleasepool { (void)RedNaviVTRegisterDecoders(); }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool { (void)RedNaviVTRegisterDecoders(); }
+        });
     });
 }
-#endif
+#endif // RN_M2V_VCN
+#endif // RN_M2V_DESKTOP
 
 #ifdef RN_M2V_DESKTOP
 static BOOL nativePlayer(void) {
@@ -390,26 +538,38 @@ static BOOL desktopClient(void) {
 #if defined(RN_M2V_VCN) && defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
     if (simulatorWorker()) return YES;
 #endif
+#if defined(RN_M2V_VCN) && defined(RN_M2V_OPLUS_UID) && RN_M2V_OPLUS_UID >= 501
+    if (oplusCastMetal()) return YES;
+#endif
     if (nativePlayer()) return YES;
+#ifdef RN_M2V_GAME_APPS
+    // Shared with Vulkan discovery. The signed game identity is immutable,
+    // but the disable switches are rechecked for each device. This path
+    // grants no compositor targets or player-specific timing preferences.
+    NSString *game = rn_native_game_name();
+    if (game) return rn_game_user_allows(game);
+#endif
 #ifdef RN_M2V_FX314
     if (RNM2VFXClient()) return YES;
 #endif
-#ifdef RN_M2V_VCN
-    return chromeVideoClient();
-#else
     return NO;
+}
+
+static BOOL admittedClient(unsigned port) {
+    if (!rn_global_controls(clientExecutable())) return NO;
+    if (ordinaryApp() || desktopClient()) return YES;
+#if defined(RN_M2V_VCN) && defined(RN_M2V_GVA_UID) && RN_M2V_GVA_UID >= 501
+    if (gvaClient()) return !port || gvaAccelerator(port);
 #endif
+    return NO;
 }
 #endif
 
 int rn_device_admitted(unsigned port) {
 #ifdef RN_M2V_DESKTOP
-    if (!port || !IOObjectConformsTo(port, "RedNaviAccel2")) return NO;
     @autoreleasepool {
-        if (!desktopClient()) return NO;
+        return gateTwo(port) && admittedClient(port);
     }
-    id gate = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("RedNaviMetalGate"), NULL, 0));
-    return [gate isKindOfClass:NSNumber.class] && [gate unsignedIntValue] == 2;
 #else
     (void)port;
     return rn_probe_admitted();
@@ -474,11 +634,14 @@ static rn_m2v_device *handle(id obj, SEL sel) {
     uint64_t identifier = 0;
     if (IORegistryEntryGetRegistryEntryID(port, &identifier) != KERN_SUCCESS || !identifier) return nil;
     objc_setAssociatedObject(self, &registryKey, @(identifier), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if defined(RN_M2V_VCN) && defined(RN_M2V_GVA_UID) && RN_M2V_GVA_UID >= 501
+    if (!desktopClient() && gvaClient() && gvaSlot(port, identifier))
+        objc_setAssociatedObject(self, &gvaSlotKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#endif
 #ifdef RN_M2V_VCN
-    if (chromeVideoClient()) {
-        videoDiagnostic("Metal service admitted");
-        scheduleVideoRegistration();
-    }
+    // Decoder registration has its own device and can proceed independently
+    // of the graphics runtime once the actual service has passed admission.
+    scheduleVideoRegistration();
 #endif
 #endif
     RedNaviM2VDevice *owner = [[RedNaviM2VDevice alloc] initWithAcceleratorPort:port];
@@ -487,7 +650,15 @@ static rn_m2v_device *handle(id obj, SEL sel) {
         return nil;
     }
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN)
-    if (chromeVideoClient()) videoDiagnostic("runtime ready");
+#if defined(RN_M2V_OPLUS_UID) && RN_M2V_OPLUS_UID >= 501
+    if (oplusCastMetal())
+        os_log(OS_LOG_DEFAULT, "rn-m2v: O+Connect cast Metal device ready 0x%{public}llx",
+               (unsigned long long)identifier);
+#endif
+#if defined(RN_M2V_GVA_UID) && RN_M2V_GVA_UID >= 501
+    if (!desktopClient() && gvaClient())
+        os_log(OS_LOG_DEFAULT, "rn-m2v: GVA Metal device ready 0x%llx", (unsigned long long)identifier);
+#endif
 #if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
     if (simulatorWorker()) os_log(OS_LOG_DEFAULT, "rn-m2v: Simulator worker ready");
 #endif
@@ -528,7 +699,7 @@ __attribute__((constructor)) static void register_device(void) {
 #if defined(RN_M2V_VCN) && defined(RN_M2V_NATIVE_ENCODERS)
         prepareNativeEncoders();
 #endif
-        if (!desktopClient()) return;
+        if (!admittedClient(0) || !currentGateTwo()) return;
     }
 #else
     if (!rn_probe_admitted()) return;
@@ -542,6 +713,11 @@ __attribute__((constructor)) static void register_device(void) {
     class_addMethod(probe, sel_registerName("featureProfile"), (IMP)featureProfile, "Q16@0:8");
 #ifdef RN_M2V_DESKTOP
     class_addMethod(probe, @selector(registryID), (IMP)registryID, "Q16@0:8");
+#if defined(RN_M2V_VCN) && defined(RN_M2V_GVA_UID) && RN_M2V_GVA_UID >= 501
+    Method location = class_getInstanceMethod(base, @selector(location));
+    if (location && !desktopClient() && gvaClient())
+        class_addMethod(probe, @selector(location), (IMP)gvaLocation, method_getTypeEncoding(location));
+#endif
 #endif
     class_addProtocol(probe, @protocol(MTLDevice));
     Protocol *spi = objc_getProtocol("MTLDeviceSPI");
@@ -563,6 +739,12 @@ __attribute__((constructor)) static void register_device(void) {
     objc_registerClassPair(probe);
 }
 
-#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN)
-BOOL rn_m2v_chrome_client(void) { return chromeVideoClient(); }
+#ifdef RN_M2V_DESKTOP
+BOOL rn_m2v_chromium_gpu(void) { return appOptions().gpu; }
+#ifdef RN_M2V_VCN
+// Retain the Chrome-only diagnostic for older clients.
+BOOL rn_m2v_chrome_client(void) {
+    return rn_chrome_gpu(clientExecutable(), *_NSGetArgc(), *_NSGetArgv()) && videoAllowed();
+}
+#endif
 #endif

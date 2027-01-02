@@ -36,10 +36,11 @@ path = "src/bin/ws_colorfill.rs"
 
 [features]
 fx314 = []
+corner-aa = []
 
 [dependencies]
-metal2vulkan = { path = ".upstream/dd023e0effed020921639f3ac2a0729971b63fd1/crates/metal2vulkan" }
-metal2vulkan-runtime = { path = ".upstream/dd023e0effed020921639f3ac2a0729971b63fd1/crates/metal2vulkan-runtime" }
+metal2vulkan = { path = ".upstream/8ae20d2afb38519216390d3154bf9636be8f1fe8/crates/metal2vulkan" }
+metal2vulkan-runtime = { path = ".upstream/8ae20d2afb38519216390d3154bf9636be8f1fe8/crates/metal2vulkan-runtime" }
 # Only the ICD function-pointer type and lifetime guard; Vulkan execution stays upstream.
 ash = { version = "0.38", default-features = false, features = ["std"] }
 libloading = "0.8"

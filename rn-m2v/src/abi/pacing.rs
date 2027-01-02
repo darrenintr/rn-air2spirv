@@ -23,6 +23,16 @@ pub(super) struct SurfacesUsed {
     pub x420_reused: u64,
     pub x420_refreshed: u64,
     pub patch_misses: [u32; 8],
+    #[cfg(feature = "corner-aa")]
+    pub corner_commands: u64,
+    #[cfg(feature = "corner-aa")]
+    pub corner_linear: u64,
+    #[cfg(feature = "corner-aa")]
+    pub corner_prime: u64,
+    #[cfg(feature = "corner-aa")]
+    pub corner_delta: u64,
+    #[cfg(feature = "corner-aa")]
+    pub corner_fused: u64,
 }
 
 #[derive(Default)]
@@ -158,6 +168,18 @@ impl Pacing {
             s.patches, s.patch_bytes, s.local, s.chained, s.x420_reused, s.x420_refreshed,
             s.sparse_outputs, s.sparse_saved,
         );
+        // reportPacing runs on completed, error-free commands. A command
+        // count is not a count of flips or changed pixels.
+        #[cfg(feature = "corner-aa")]
+        {
+            let extra = format!(
+                " corner_aa_cmds={} aa_linear={} aa_delta={} aa_prime={} aa_fused={}",
+                s.corner_commands, s.corner_linear, s.corner_delta, s.corner_prime, s.corner_fused
+            );
+            if msg.len() + extra.len() < capacity {
+                msg.push_str(&extra);
+            }
+        }
         // Same order as surfaces::PatchMiss. Keep the original summary
         // intact, including its terminating NUL, for smaller caller buffers.
         if s.patch_misses != [0; 8] {
@@ -252,6 +274,22 @@ pub unsafe extern "C" fn rn_m2v_command_desktop_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "corner-aa")]
+    #[test]
+    fn corner_count_is_interval_scoped() {
+        let mut p = Pacing::default();
+        assert!(p.note(1, 768, || panic!()).is_none());
+        p.surfaces.corner_commands = 17;
+        p.surfaces.corner_linear = 15;
+        p.surfaces.corner_prime = 2;
+        p.surfaces.corner_fused = 1;
+        p.surfaces.corner_delta = 11;
+        let first = p.note(INTERVAL_NS + 1, 768, Totals::default).unwrap();
+        assert!(first.contains(" corner_aa_cmds=17 aa_linear=15 aa_delta=11 aa_prime=2 aa_fused=1"));
+        let second = p.note(2 * INTERVAL_NS + 1, 768, Totals::default).unwrap();
+        assert!(second.contains(" corner_aa_cmds=0 aa_linear=0 aa_delta=0 aa_prime=0 aa_fused=0"));
+    }
 
     #[test]
     fn patch_misses_reset_and_are_never_partially_appended() {

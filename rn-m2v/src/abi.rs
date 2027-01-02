@@ -111,6 +111,8 @@ impl<T> Default for HostImportCache<T> {
 // Drop host_cache before device and _instance so cached buffers/blocks and
 // their retained IOSurface contexts release while VkDevice is still live.
 pub struct DeviceHandle {
+    #[cfg(feature = "corner-aa")]
+    corner_pipeline: std::sync::OnceLock<Option<corner_aa::Pipelines>>,
     host_cache: Mutex<HostImportCache>,
     small_buffers: Mutex<small_buffers::Tail<Block>>,
     pipeline_reflections: reflection::ReflectionCache,
@@ -138,6 +140,8 @@ impl Drop for Release {
 }
 
 pub struct BufferHandle {
+    #[cfg(feature = "corner-aa")]
+    corner: Option<Arc<corner_aa::Pass>>,
     buffer: Buffer,
     _block: Arc<Block>,
 }
@@ -380,6 +384,8 @@ pub unsafe extern "C" fn rn_m2v_open(
         let textures = Pool::grant(&device, IndexClass::Texture)?;
         let samplers = Pool::grant(&device, IndexClass::Sampler)?;
         Ok(DeviceHandle {
+            #[cfg(feature = "corner-aa")]
+            corner_pipeline: std::sync::OnceLock::new(),
             host_cache: Mutex::new(HostImportCache::default()),
             small_buffers: Mutex::new(small_buffers::Tail::default()),
             pipeline_reflections: reflection::ReflectionCache::default(),
@@ -514,6 +520,8 @@ pub use x420::X420Layout;
 mod surfaces;
 pub use surfaces::*;
 
+#[cfg(feature = "corner-aa")]
+mod corner_aa;
 mod scanout;
 pub use scanout::*;
 

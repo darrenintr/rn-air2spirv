@@ -53,7 +53,65 @@ impl Drop for Reservation {
     }
 }
 
+// Optional raw reference for the final compositor output only. Never
+// compare against host pages or use a previous scanout slot as a baseline.
+#[cfg(feature = "corner-aa")]
+struct Reference {
+    buffer: Buffer,
+    _block: Block,
+    charge: Reservation,
+}
+
+#[cfg(feature = "corner-aa")]
+static REFERENCE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "corner-aa")]
+impl Drop for Reference {
+    fn drop(&mut self) {
+        REFERENCE_BYTES.fetch_sub(self.charge.0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "corner-aa")]
+impl Reference {
+    fn new(device: &Device) -> Option<Self> {
+        // Leave room for later ordinary mirrors. Failure keeps the normal
+        // full synchronization, with no repeated allocation in the hot path.
+        let limit = COMPOSITOR_LIMIT - (64 << 20);
+        let cap = 32 << 20;
+        if RESERVED
+            .load(Ordering::Relaxed)
+            .saturating_add(NATIVE_BYTES)
+            > limit
+            || REFERENCE_BYTES
+                .load(Ordering::Relaxed)
+                .saturating_add(NATIVE_BYTES)
+                > cap
+        {
+            return None;
+        }
+        let block = device.take_block(MemoryClass::Private, NATIVE_BYTES).ok()?;
+        if !block.device_local || block.contents.is_some() {
+            return None;
+        }
+        let charge = Reservation::take(block.len, limit)?;
+        let buffer = device.new_buffer(block.id, 0, NATIVE_BYTES, None).ok()?;
+        REFERENCE_BYTES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(block.len).filter(|&n| n <= cap)
+            })
+            .ok()?;
+        Some(Self {
+            buffer,
+            _block: block,
+            charge,
+        })
+    }
+}
+
 pub(super) struct Mirror {
+    #[cfg(feature = "corner-aa")]
+    reference: std::sync::OnceLock<Option<Reference>>,
     _block: Block,
     host: Buffer,
     history: Mutex<handoff::History>,
@@ -76,7 +134,17 @@ impl Mirror {
         self.history
             .try_lock()
             .is_ok_and(|h| h.latest.is_none() && h.lost.is_none() && !h.local)
-            .then_some(self._reservation.0)
+            .then(|| {
+                let bytes = self._reservation.0;
+                #[cfg(feature = "corner-aa")]
+                let bytes = bytes
+                    + self
+                        .reference
+                        .get()
+                        .and_then(Option::as_ref)
+                        .map_or(0, |r| r.charge.0);
+                bytes
+            })
     }
 
     pub(super) fn make(
@@ -114,6 +182,8 @@ impl Mirror {
         Ok((
             buffer,
             Self {
+                #[cfg(feature = "corner-aa")]
+                reference: Default::default(),
                 _block: private,
                 host: device
                     .new_buffer(host.id, span.start, len, None)
@@ -230,6 +300,87 @@ impl PatchMiss {
     }
 }
 
+#[cfg(feature = "corner-aa")]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Export {
+    #[default]
+    Normal,
+    Prime,
+    FusedPrime,
+    Delta,
+}
+
+#[cfg(feature = "corner-aa")]
+impl Export {
+    fn select(h: &handoff::History, seed: u32, pending: bool, alias: bool, blit: bool) -> Self {
+        if blit || h.host_only || !handoff::can_patch(h.baseline, seed, h.local, pending, alias) {
+            Self::Normal
+        } else if h.captured {
+            Self::Delta
+        } else {
+            Self::Prime
+        }
+    }
+
+    // This replaces a full export, never a conditional one. Queue
+    // serialization and the flight chain still own predecessor ordering.
+    // No older reference contents are used. Only comparison-enabled
+    // compositor output may opt in, preserving the normal motion path.
+    fn with_comparison(self, h: &handoff::History, pending: bool, alias: bool, blit: bool) -> Self {
+        if self == Self::Prime
+            || (pending && !alias && !blit && !h.local && !h.host_only && h.lost.is_none())
+        {
+            Self::FusedPrime
+        } else {
+            self
+        }
+    }
+
+    // Warm up a device-local reference with the ordinary full export.
+    // After confirmation one GPU pass owns both the per-pixel export
+    // and the independently filtered display output.
+    fn prepare<'a>(
+        self,
+        a: &'a Access,
+        input: Option<&mut corner_aa::Input<'a>>,
+        blit: &mut BlitCommandEncoder,
+    ) -> Result<Self, String> {
+        if self == Self::Normal || a.patch_bytes != 0 {
+            return Ok(Self::Normal);
+        }
+        let m = a.import.mirror.as_ref().unwrap();
+        let Some(raw) = m.reference.get().and_then(Option::as_ref) else {
+            return Ok(Self::Normal);
+        };
+        let Some(input) = input else {
+            return Ok(Self::Normal);
+        };
+        if self == Self::FusedPrime {
+            return Ok(if input.enable_prime(&raw.buffer, &m.host) {
+                Self::FusedPrime
+            } else {
+                Self::Normal
+            });
+        }
+        if self == Self::Delta {
+            if !input.enable_delta(&raw.buffer, &m.host) {
+                return Ok(Self::Normal);
+            }
+        } else {
+            blit.copy_from_buffer_to_buffer(&a.import.buffer, 0, &raw.buffer, 0, NATIVE_BYTES)
+                .map_err(|e| format!("raw compositor reference: {e}"))?;
+        }
+        Ok(self)
+    }
+}
+
+struct Snapshot {
+    image: Texture,
+    slot: Buffer,
+    #[cfg(feature = "corner-aa")]
+    linear: SurfaceBinding,
+}
+
 #[derive(Default)]
 pub(super) struct Surfaces {
     list: Vec<Access>,
@@ -239,7 +390,19 @@ pub(super) struct Surfaces {
     damage: damage::Damage,
     target: Option<(SurfaceBinding, Texture, u64)>,
     native: Option<(SurfaceBinding, Buffer)>,
-    snapshot: Option<(Texture, Buffer)>,
+    snapshot: Option<Snapshot>,
+    #[cfg(feature = "corner-aa")]
+    corner: Option<(Arc<corner_aa::Pass>, Buffer)>,
+    #[cfg(feature = "corner-aa")]
+    comparison: Option<(Buffer, Buffer)>,
+    #[cfg(feature = "corner-aa")]
+    corner_encoded: bool,
+    #[cfg(feature = "corner-aa")]
+    corner_linear: bool,
+    #[cfg(feature = "corner-aa")]
+    export: Export,
+    #[cfg(feature = "corner-aa")]
+    pub(super) explicit_blit: bool,
     complex: bool,
     patch_miss: PatchMiss,
     multiple_passes: bool,
@@ -312,6 +475,15 @@ impl Surfaces {
 
     // Count each mirrored plane once per command, under its first binding.
     pub(super) fn count(&self, totals: &mut pacing::SurfacesUsed) {
+        #[cfg(feature = "corner-aa")]
+        if self.corner_encoded {
+            totals.corner_commands += 1;
+            totals.corner_linear += u64::from(self.corner_linear);
+            totals.corner_delta += u64::from(self.export == Export::Delta);
+            totals.corner_prime +=
+                u64::from(matches!(self.export, Export::Prime | Export::FusedPrime));
+            totals.corner_fused += u64::from(self.export == Export::FusedPrime);
+        }
         totals.chained += self.chained;
         totals.x420_reused += self.x420_reused;
         totals.x420_refreshed += self.x420_refreshed;
@@ -345,6 +517,8 @@ impl Surfaces {
                         totals.sparse_saved += a.import.buffer.length() - a.patch_bytes;
                     }
                 } else {
+                    // Retain the conservative logical size. The conditional
+                    // kernel does not read back a changed-pixel counter.
                     totals.requested += a.import.buffer.length();
                     let n = &mut totals.patch_misses[self.patch_miss as usize];
                     *n = n.saturating_add(1);
@@ -508,6 +682,12 @@ impl Surfaces {
         if self.local && (!single || self.multiple_passes) {
             return Err("exclusive output changed after admission".into());
         }
+        #[cfg(feature = "corner-aa")]
+        let mut candidate = Export::Normal;
+        #[cfg(feature = "corner-aa")]
+        {
+            self.export = Export::Normal;
+        }
         let mut parents = Vec::new();
         for a in &mut self.list {
             // A rejected preflight can be retried after a different writer.
@@ -561,6 +741,16 @@ impl Surfaces {
                 // and writers must use the producer's GPU bytes, even at seed 0.
                 self.chained += 1;
                 a.seed = mirror.seen.load(Ordering::Acquire) as u32;
+                #[cfg(feature = "corner-aa")]
+                if self.comparison.is_some()
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.linear.same(&a.import))
+                {
+                    candidate =
+                        Export::Normal.with_comparison(&h, true, aliased, self.explicit_blit);
+                }
                 if output {
                     self.patch_miss = PatchMiss::Pending;
                 }
@@ -593,6 +783,20 @@ impl Surfaces {
                 if a.import.owner.chroma.is_some() {
                     self.x420_reused += u64::from(!refresh);
                     self.x420_refreshed += u64::from(refresh);
+                }
+            }
+            // A user blit could already have written an intermediate image
+            // to the host. Other attachments are independent: this decision
+            // only replaces the last export of the exact admitted root.
+            #[cfg(feature = "corner-aa")]
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.linear.same(&a.import))
+            {
+                candidate = Export::select(&h, seed, pending, aliased, self.explicit_blit);
+                if self.comparison.is_some() {
+                    candidate = candidate.with_comparison(&h, false, aliased, self.explicit_blit);
                 }
             }
             if output && !self.local {
@@ -630,10 +834,24 @@ impl Surfaces {
             let mut blit = command
                 .blit_command_encoder()
                 .map_err(|e| format!("IOSurface blit: {e}"))?;
-            // This final read can't dirty any pixel. Encode it next to the
-            // host export instead of opening a user blit (which must revoke
-            // damage tracking). The rotating slot always gets a FULL frame.
-            if let Some((image, dst)) = &self.snapshot {
+            // Encode the final read alongside the export. A snapshot may
+            // fuse the unfiltered host update and the complete output in one
+            // dispatch. A rotating slot must always contain a complete frame.
+            let snapshot = self.snapshot.as_ref();
+            // Choose once for both encoders. Only this exact snapshot can
+            // read the final linear image in place. Its import stays in the
+            // flight and participates in all existing export/ordering checks.
+            #[cfg(feature = "corner-aa")]
+            let mut linear = self
+                .corner
+                .as_ref()
+                .and_then(|(pass, _)| pass.linear_input(&snapshot?.linear));
+            #[cfg(feature = "corner-aa")]
+            let snapshot = snapshot.filter(|_| linear.is_none());
+            if let Some(Snapshot {
+                image, slot: dst, ..
+            }) = snapshot
+            {
                 let place = TexturePlace {
                     slice: 0,
                     level: 0,
@@ -648,6 +866,17 @@ impl Surfaces {
                     .map_err(|e| format!("final IOSurface snapshot: {e}"))?;
             }
             for a in writes() {
+                #[cfg(feature = "corner-aa")]
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.linear.same(&a.import))
+                {
+                    self.export = candidate.prepare(a, linear.as_mut(), &mut blit)?;
+                    if matches!(self.export, Export::Delta | Export::FusedPrime) {
+                        continue;
+                    }
+                }
                 if let Some((_, src)) = self.native.as_ref().filter(|(s, _)| s.same(&a.import)) {
                     let mirror = a.import.mirror.as_ref().unwrap();
                     blit.copy_from_buffer_to_buffer(src, 0, &mirror.host, 0, NATIVE_BYTES)
@@ -666,7 +895,22 @@ impl Surfaces {
                         .map_err(|e| format!("export IOSurface: {e}"))?;
                 }
             }
+            // Preserve the complete unfiltered host export. Only a confirmed
+            // native/snapshot slot is eligible, within this submission's fence.
+            #[cfg(feature = "corner-aa")]
+            if linear.is_none() {
+                if let Some((pass, slot)) = &self.corner {
+                    pass.copy(&mut blit, slot)?;
+                }
+            }
             blit.end_encoding();
+            #[cfg(feature = "corner-aa")]
+            if let Some((pass, slot)) = &self.corner {
+                let fused = linear.is_some();
+                pass.encode(command, slot, linear, self.comparison.as_ref())?;
+                self.corner_encoded = true;
+                self.corner_linear = fused;
+            }
         }
         for a in writes() {
             let mirror = a.import.mirror.as_ref().unwrap();
@@ -674,6 +918,14 @@ impl Surfaces {
             // Install under both SUBMIT and the history lock. Failed or
             // unpublished generations conservatively keep the check enabled.
             mirror.may_be_pending.store(true, Ordering::Release);
+            #[cfg(feature = "corner-aa")]
+            {
+                h.captured = self.export != Export::Normal
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.linear.same(&a.import));
+            }
             h.latest = Some(flight.clone());
             h.lost = None;
             h.local = self.local;
@@ -715,7 +967,7 @@ impl Surfaces {
     }
 }
 
-const NATIVE_BYTES: u64 = 7680 * 1080;
+pub(super) const NATIVE_BYTES: u64 = 7680 * 1080;
 
 // Only the internal terminal copy into a fresh private display slot may
 // share the export encoder. The public blit path remains conservative.
@@ -759,8 +1011,71 @@ pub unsafe extern "C" fn rn_m2v_command_plan_snapshot(
         return 1;
     }
     c.leases.hold_optional(&t.lease);
-    c.surfaces.snapshot = Some((t.texture.clone(), b.buffer.clone()));
+    #[cfg(feature = "corner-aa")]
+    {
+        c.surfaces.corner = b
+            .corner
+            .as_ref()
+            .map(|pass| (pass.clone(), b.buffer.clone()));
+    }
+    // Planning precedes the submit lock. Allocate at most once per root,
+    // outside the critical section shared with unrelated commands.
+    #[cfg(feature = "corner-aa")]
+    if let Some(pass) = b.corner.as_ref().filter(|p| p.supports_delta()) {
+        let mirror = s.mirror.as_ref().unwrap();
+        mirror
+            .reference
+            .get_or_init(|| Reference::new(&pass.device));
+    }
+    c.surfaces.snapshot = Some(Snapshot {
+        image: t.texture.clone(),
+        slot: b.buffer.clone(),
+        #[cfg(feature = "corner-aa")]
+        linear: s.clone(),
+    });
     0
+}
+
+// The pool owns both allocations until publication. The previous slot
+// has a kernel read lease for the lifetime of the command. Never compare
+// a mirror with its own old contents, even when both seeds match.
+#[no_mangle]
+pub unsafe extern "C" fn rn_m2v_command_compare_snapshot(
+    command: *mut CommandHandle,
+    previous: *const BufferHandle,
+    counts: *const BufferHandle,
+) -> i32 {
+    #[cfg(feature = "corner-aa")]
+    {
+        let (Some(c), Some(front), Some(bins)) =
+            (command.as_mut(), previous.as_ref(), counts.as_ref())
+        else {
+            return 1;
+        };
+        let Some((pass, slot)) = c.surfaces.corner.as_ref() else {
+            return 1;
+        };
+        if c.commands.status() != CommandBufferStatus::NotEnqueued
+            || c.surfaces.snapshot.is_none()
+            || c.surfaces.comparison.is_some()
+            || !pass.supports_comparison()
+            || front.corner.is_none()
+            || front.buffer.length() != NATIVE_BYTES
+            || front.buffer.contents().is_some()
+            || front.buffer.gpu_address() == slot.gpu_address()
+            || bins.buffer.length() != 120 * 135 * 4
+            || bins.buffer.contents().is_none()
+        {
+            return 1;
+        }
+        c.surfaces.comparison = Some((front.buffer.clone(), bins.buffer.clone()));
+        0
+    }
+    #[cfg(not(feature = "corner-aa"))]
+    {
+        let _ = (command, previous, counts);
+        1
+    }
 }
 
 // Called after the final encoder. Export straight from the linear render
@@ -811,6 +1126,13 @@ pub unsafe extern "C" fn rn_m2v_command_export_target(
         }
     }
     c.surfaces.add(t, Use::Write);
+    #[cfg(feature = "corner-aa")]
+    {
+        c.surfaces.corner = b
+            .corner
+            .as_ref()
+            .map(|pass| (pass.clone(), b.buffer.clone()));
+    }
     c.surfaces.native = Some((s.clone(), b.buffer.clone()));
     0
 }
@@ -916,6 +1238,64 @@ pub unsafe extern "C" fn rn_m2v_command_surface_published(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "corner-aa")]
+    fn pending_refresh_writes_every_word_and_never_certifies_a_delta() {
+        for mask in 0..32 {
+            let h = handoff::History {
+                captured: true,
+                local: mask & 1 != 0,
+                host_only: mask & 2 != 0,
+                lost: (mask & 4 != 0).then_some(1),
+                ..Default::default()
+            };
+            let pending = Export::Normal.with_comparison(&h, true, mask & 8 != 0, mask & 16 != 0);
+            assert_eq!(
+                pending,
+                if mask == 0 {
+                    Export::FusedPrime
+                } else {
+                    Export::Normal
+                }
+            );
+            assert_eq!(
+                Export::Normal.with_comparison(&h, false, false, false),
+                Export::Normal
+            );
+            assert_eq!(Export::select(&h, 4, false, false, false), Export::Normal);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "corner-aa")]
+    fn conditional_export_needs_a_published_raw_generation() {
+        let mut h = handoff::History::default();
+        let select = |h: &handoff::History, seed| Export::select(h, seed, false, false, false);
+        assert_eq!(select(&h, 4), Export::Normal);
+        h.baseline = Some(4);
+        assert_eq!(select(&h, 4), Export::Prime);
+        h.captured = true;
+        assert_eq!(select(&h, 4), Export::Delta);
+        for seed in [0, 3, 5, u32::MAX] {
+            assert_eq!(select(&h, seed), Export::Normal);
+        }
+        for mask in 1..32 {
+            h.local = mask & 1 != 0;
+            h.host_only = mask & 2 != 0;
+            assert_eq!(
+                Export::select(&h, 4, mask & 4 != 0, mask & 8 != 0, mask & 16 != 0),
+                Export::Normal
+            );
+        }
+        h = handoff::History {
+            captured: true,
+            ..Default::default()
+        };
+        assert_eq!(select(&h, 4), Export::Normal);
+        h.baseline = Some(0);
+        assert_eq!(select(&h, 0), Export::Normal);
+    }
 
     #[test]
     fn late_publication_cannot_confirm_a_distinct_writer_with_identical_state() {

@@ -20,22 +20,40 @@ static inline bool rn_policy_matches(RNVideoDecision v, const struct stat *dir, 
 }
 #endif
 
-// Chrome also uses helpers for rendering web content and for network services.
-// Match the GPU process only. The caller still checks the device gate.
-static inline bool rn_chrome_gpu(const char *name, int argc, char *const *argv) {
-    if (!name || !argv ||
-        (strcmp(name, "Google Chrome Helper") &&
-         strcmp(name, "Google Chrome Helper (GPU)") &&
-         strcmp(name, "Google Chrome Helper (Aperitif GPU)") &&
-         strcmp(name, "Google Chrome Helper (Aperitif)"))) return false;
-    bool gpu = false;
-    for (int i = 1; i < argc && argv[i]; ++i) {
+// The Chromium GPU process has the same role in Chrome, Electron and CEF.
+// Its executable name is used for exclusions, never as proof of the role.
+typedef struct {
+    bool gpu, metal, decoder;
+} RNAppOptions;
+
+static inline RNAppOptions rn_app_options(int argc, char *const *argv) {
+    RNAppOptions opts = {false, true, true};
+    bool typed = false;
+    for (int i = 1; argv && i < argc && argv[i]; ++i) {
         if (!strncmp(argv[i], "--type=", 7)) {
-            if (gpu || strcmp(argv[i], "--type=gpu-process")) return false;
-            gpu = true;
+            const char *type = argv[i] + 7;
+            if (typed || !strcmp(type, "renderer") || !strcmp(type, "utility") ||
+                !strcmp(type, "zygote") || !strcmp(type, "broker"))
+                return (RNAppOptions){false, false, false};
+            // Ordinary command-line tools can use --type for their own data.
+            opts.gpu = !strcmp(type, "gpu-process");
+            typed = true;
         }
-        if (!strcmp(argv[i], "--disable-accelerated-video-decode") ||
-            !strcmp(argv[i], "--disable-gpu")) return false;
+        if (!strcmp(argv[i], "--disable-gpu") || !strcmp(argv[i], "--use-gl=disabled"))
+            return (RNAppOptions){false, false, false};
+        if (!strcmp(argv[i], "--disable-accelerated-video-decode")) opts.decoder = false;
     }
-    return gpu;
+    return opts;
+}
+
+static inline bool rn_chrome_helper(const char *name) {
+    return name && (!strcmp(name, "Google Chrome Helper") ||
+                    !strcmp(name, "Google Chrome Helper (GPU)") ||
+                    !strcmp(name, "Google Chrome Helper (Aperitif GPU)") ||
+                    !strcmp(name, "Google Chrome Helper (Aperitif)"));
+}
+
+static inline bool rn_chrome_gpu(const char *name, int argc, char *const *argv) {
+    RNAppOptions opts = rn_app_options(argc, argv);
+    return rn_chrome_helper(name) && opts.gpu && opts.decoder;
 }

@@ -1,9 +1,10 @@
-"""Write signed build inputs for Chrome's GPU helper and optional user icons.
+"""Write build inputs for sandboxed desktop clients.
 
 The sandbox can stat the shared control files, but cannot read their contents.
-Record an eligibility bit for each client without including the control lists.
+Store exclusion digests for general clients and decision bits for dedicated groups.
 A replaced, edited or inaccessible control file invalidates this decision.
 """
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -17,7 +18,7 @@ def version(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def snapshot(path, deny, clients=HELPERS):
+def snapshot(path, deny, clients=HELPERS, exclusions=None):
     try:
         st = path.lstat()
     except FileNotFoundError:
@@ -41,8 +42,14 @@ def snapshot(path, deny, clients=HELPERS):
             continue
         if entry == '!' or len(entry.encode()) > 127:
             raise ValueError('invalid entry in video control')
-        if (deny or entry.startswith('!')) and entry.lstrip('!').strip() in clients:
-            permitted = False
+        if deny or entry.startswith('!'):
+            name = entry.lstrip('!').strip()
+            if not name:
+                raise ValueError('invalid empty exclusion')
+            if name in clients or name == '*':
+                permitted = False
+            if exclusions is not None:
+                exclusions.add(name)
     # Device numbers can change on reboot. Use them only for live comparisons,
     # pinning the directory and file inodes in the signed profile instead.
     current = path.parent.lstat()
@@ -51,9 +58,32 @@ def snapshot(path, deny, clients=HELPERS):
     return (parent.st_ino, *version(st)[1:], int(permitted))
 
 
-def header(root, icon_uid=None, sim_uid=None, stardesk_uid=None):
+def header(root, icon_uid=None, sim_uid=None, stardesk_uid=None, gva_uid=None, sidecar_uid=None, oplus_uid=None):
     lines = []
+    # The actual executable name is only known at run time. Bind the
+    # exclusion set to the same file version as its contents, without
+    # embedding names from the user's local lists in the driver.
+    for key, deny in [('DENY', True), ('ON', False)]:
+        names = set()
+        fields = snapshot(root / ('rednavi-' + key.lower()), deny, set(), names)
+        lines.append('#define RN_GLOBAL_%s { %s }' %
+                     (key, ', '.join(str(x) + 'ULL' for x in fields)))
+        values = ['{' + ','.join(str(b) for b in hashlib.sha256(name.encode()).digest()) + '}'
+                  for name in sorted(names)]
+        lines.append('#define RN_GLOBAL_%s_DIGESTS %s' % (key, ', '.join(values)))
     groups = {'VIDEO': HELPERS}
+    if gva_uid is not None:
+        if gva_uid < 501 or gva_uid != os.getuid() or os.geteuid() != gva_uid:
+            raise ValueError('GVA pilot requires the current login user')
+        groups['GVA'] = {'VTEncoderXPCService', 'com.apple.coremedia.videoencoder'}
+        lines.append('#define RN_M2V_GVA_UID %d' % gva_uid)
+    if oplus_uid is not None:
+        if oplus_uid < 501 or oplus_uid != os.getuid() or os.geteuid() != oplus_uid:
+            raise ValueError('O+Connect casting requires the current login user')
+        # The separately signed helper has its own process controls. Keep
+        # existing exclusions for O+Connect and its Electron helpers intact.
+        groups['OPLUS'] = {'手机投屏', 'com.oplus.Window', '*'}
+        lines.append('#define RN_M2V_OPLUS_UID %d' % oplus_uid)
     if stardesk_uid is not None:
         if stardesk_uid < 501 or stardesk_uid != os.getuid() or os.geteuid() != stardesk_uid:
             raise ValueError('StarDesk opt-in requires the current login user')
@@ -70,6 +100,12 @@ def header(root, icon_uid=None, sim_uid=None, stardesk_uid=None):
         groups['SIM'] = {'Simulator', 'SimMetalHost', 'SimRenderServer',
                          'com.apple.CoreSimulator.CoreSimulatorService'}
         lines.append('#define RN_M2V_SIM_UID %d' % sim_uid)
+    if sidecar_uid is not None:
+        if sidecar_uid < 501 or sidecar_uid != os.getuid() or os.geteuid() != sidecar_uid:
+            raise ValueError('Sidecar video requires the current login user')
+        groups['SIDECAR'] = {'avconferenced', 'com.apple.avconferenced',
+                             'com.apple.videoconference.camera', '/usr/libexec/avconferenced'}
+        lines.append('#define RN_M2V_SIDECAR_UID %d' % sidecar_uid)
     for kind, clients in groups.items():
         for key, deny in [('deny', True), ('on', False)]:
             fields = snapshot(root / ('rednavi-' + key), deny, clients)
@@ -82,4 +118,7 @@ if __name__ == '__main__':
     uid = os.getuid() if os.getenv('RN_M2V_USER_ICONS') == '1' else None
     sim = os.getuid() if os.getenv('RN_M2V_SIMULATOR') == '1' else None
     host = os.getuid() if os.getenv('RN_M2V_STARDESK') == '1' else None
-    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid, sim, host), encoding='ascii')
+    gva = os.getuid() if os.getenv('RN_M2V_GVA') == '1' else None
+    sidecar = os.getuid() if os.getenv('RN_M2V_SIDECAR') == '1' else None
+    oplus = os.getuid() if os.getenv('RN_M2V_OPLUS') == '1' else None
+    Path(sys.argv[1]).write_text(header(Path('/Users/Shared'), uid, sim, host, gva, sidecar, oplus), encoding='ascii')

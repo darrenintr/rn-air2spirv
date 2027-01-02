@@ -39,6 +39,18 @@ int main(void) {
     test_policy();
 #endif
     char *args[] = {"test", "--type=gpu-process", "--no-first-run", NULL};
+    RNAppOptions mainApp = rn_app_options(1, args);
+    assert(mainApp.metal && mainApp.decoder && !mainApp.gpu);
+    RNAppOptions gpu = rn_app_options(3, args);
+    assert(gpu.metal && gpu.decoder && gpu.gpu);
+    args[2] = "--disable-accelerated-video-decode";
+    gpu = rn_app_options(3, args);
+    assert(gpu.metal && !gpu.decoder && gpu.gpu);
+    args[2] = "--use-gl=disabled";
+    assert(!rn_app_options(3, args).metal);
+    args[2] = "--type=gpu-process";
+    assert(!rn_app_options(3, args).decoder);
+    args[2] = "--no-first-run";
     const char *name = "Google Chrome Helper (Aperitif)";
     assert(rn_chrome_gpu(name, 3, args));
     assert(rn_chrome_gpu("Google Chrome Helper (GPU)", 3, args));

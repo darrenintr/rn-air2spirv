@@ -26,12 +26,15 @@ typedef struct {
 } RNDisplayTimes;
 typedef struct {
     uint64_t count, prepare, dispatch, submit, retire, publish, total, peak, over5, over10;
+    // Keep the breakdown of the same slow frame. Independent maxima
+    // from unrelated submissions cannot explain a missed refresh.
+    uint64_t peakPrepare, peakDispatch, peakSubmit, peakWake, peakWait, peakPublish;
 } RNDisplaySpan;
 static os_unfair_lock rnSpanLock = OS_UNFAIR_LOCK_INIT;
 static RNDisplaySpan rnSpan;
 static uint64_t rnTime(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
 
-static void rnObserveDisplay(RNDisplayTimes t, uint64_t retired, uint64_t published) {
+static void rnObserveDisplay(RNDisplayTimes t, uint64_t wake, uint64_t retired, uint64_t published) {
     uint64_t total = published - t.commit;
     os_unfair_lock_lock(&rnSpanLock);
     rnSpan.count++;
@@ -41,7 +44,15 @@ static void rnObserveDisplay(RNDisplayTimes t, uint64_t retired, uint64_t publis
     rnSpan.retire += retired - t.scheduled;
     rnSpan.publish += published - retired;
     rnSpan.total += total;
-    if (total > rnSpan.peak) rnSpan.peak = total;
+    if (total > rnSpan.peak) {
+        rnSpan.peak = total;
+        rnSpan.peakPrepare = t.queued - t.commit;
+        rnSpan.peakDispatch = t.worker - t.queued;
+        rnSpan.peakSubmit = t.scheduled - t.worker;
+        rnSpan.peakWake = wake - t.scheduled;
+        rnSpan.peakWait = retired - wake;
+        rnSpan.peakPublish = published - retired;
+    }
     rnSpan.over5 += total > 5000000;
     rnSpan.over10 += total > 10000000;
     os_unfair_lock_unlock(&rnSpanLock);
@@ -54,17 +65,22 @@ static void rnReportDisplay(os_log_t log) {
     os_unfair_lock_unlock(&rnSpanLock);
     if (!s.count) return;
     uint64_t scale = s.count * 1000;
-    os_log(log, "rn-m2v display outputs=%{public}llu mean_us prepare=%{public}llu dispatch=%{public}llu submit_to_scheduled=%{public}llu scheduled_to_retired=%{public}llu publish=%{public}llu total=%{public}llu peak_us=%{public}llu over5ms=%{public}llu over10ms=%{public}llu",
+    os_log(log, "rn-m2v display outputs=%{public}llu mean_us prepare=%{public}llu dispatch=%{public}llu submit_to_scheduled=%{public}llu scheduled_to_retired=%{public}llu publish=%{public}llu total=%{public}llu peak_us=%{public}llu over5ms=%{public}llu over10ms=%{public}llu "
+           "peak_us_prepare_dispatch_submit_wake_wait_publish=%{public}llu/%{public}llu/%{public}llu/%{public}llu/%{public}llu/%{public}llu",
            s.count, s.prepare/scale, s.dispatch/scale, s.submit/scale, s.retire/scale,
-           s.publish/scale, s.total/scale, s.peak/1000, s.over5, s.over10);
+           s.publish/scale, s.total/scale, s.peak/1000, s.over5, s.over10,
+           s.peakPrepare/1000, s.peakDispatch/1000, s.peakSubmit/1000, s.peakWake/1000,
+           s.peakWait/1000, s.peakPublish/1000);
 }
 #endif
 
 // The desktop bundle can also be loaded in a video helper. Match the actual
 // system executable once, independently of that client's Metal admission.
-static void reportPacing(RedNaviM2VQueue *queue, const rn_m2v_command *command) {
-    static os_log_t log;
+// Only the actual system compositor can use the queue-only marker path.
+// This is the same executable identity check used for pacing telemetry.
+static BOOL rnSystemCompositor(void) {
     static dispatch_once_t once;
+    static BOOL matched;
     dispatch_once(&once, ^{
         char executable[PATH_MAX] = {0};
         uint32_t size = sizeof executable;
@@ -73,18 +89,36 @@ static void reportPacing(RedNaviM2VQueue *queue, const rn_m2v_command *command) 
         if (!stat(executable, &actual) &&
             !stat("/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer", &expected) &&
             actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino)
+            matched = YES;
+    });
+    return matched;
+}
+
+static _Atomic unsigned long long rnEmptyMarkers;
+
+static void reportPacing(RedNaviM2VQueue *queue, const rn_m2v_command *command) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (rnSystemCompositor())
             log = os_log_create("org.rednavi.m2v", "pacing");
 #if defined(RN_M2V_SIM_UID) && RN_M2V_SIM_UID >= 501
         // Only commands from admitted workers reach this point.
-        else if (rn_sim_requirement(executable, getuid(), geteuid(), RN_M2V_SIM_UID))
-            log = os_log_create("org.rednavi.m2v", "simulator");
+        else {
+            char executable[PATH_MAX] = {0};
+            uint32_t size = sizeof executable;
+            if (!_NSGetExecutablePath(executable, &size) &&
+                rn_sim_requirement(executable, getuid(), geteuid(), RN_M2V_SIM_UID))
+                log = os_log_create("org.rednavi.m2v", "simulator");
+        }
 #endif
     });
     if (!log || !command) return;
     char summary[768];
     if (rn_m2v_command_desktop_stats([(RedNaviM2VDevice *)queue.device rnHandle], command,
                                      summary, sizeof(summary))) {
-        os_log(log, "rn-m2v pacing %{public}s", summary);
+        os_log(log, "rn-m2v pacing %{public}s empty_markers=%{public}llu build=metal-91", summary,
+               atomic_exchange_explicit(&rnEmptyMarkers,0,memory_order_relaxed));
 #ifdef RN_M2V_DCN_TARGETS
 #define RN_DCN_READ(x) atomic_load_explicit(&(x),memory_order_relaxed)
         os_log(log, "rn-m2v dcn totals passes=%{public}llu load=%{public}llu direct=%{public}llu candidates=%{public}llu attempts=%{public}llu copies=%{public}llu copy_errors=%{public}llu ready=%{public}llu pool_denied=%{public}llu joined=%{public}llu",
@@ -311,6 +345,7 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
     MTLCommandBufferStatus _state;
     BOOL _scheduleClosed, _retired, _delivered, _waitsForEvent, _hostHandoff;
     BOOL _localHandoff, _hasEvent, _encodedPass;
+    BOOL _hasBlit;
     RedNaviM2VTexture *_localOutput;
     uint64_t _traceID;
 }
@@ -428,10 +463,14 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
     if (RNM2VFXActive(_queue.device)) return;
 #endif
     RN_DCN_COUNT(rnSnapshotTries);
-    RNM2VOutputLease *lease = [pool acquire:tex device:[(RedNaviM2VDevice *)_queue.device rnHandle] native:YES];
+    RNM2VOutputLease *lease = [pool acquire:tex device:[(RedNaviM2VDevice *)_queue.device rnHandle] native:YES compare:YES];
     if (!lease) return;
     if (!rn_m2v_command_plan_snapshot(_handle,lease.buffer,tex.handle)) {
         lease.snapshot = YES;
+#ifdef RN_M2V_DAMAGE
+        if (lease.bins && rn_m2v_command_compare_snapshot(_handle,lease.reference,lease.bins))
+            lease.bins = NULL;
+#endif
         _displayOutput = lease;
         RN_DCN_COUNT(rnSnapshotCopies);
         RN_DCN_COUNT(rnJoinedCopies);
@@ -691,7 +730,7 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
             !_localSets.count && !_queue.rnSets.count) {
             if (native) RN_DCN_COUNT(rnDirectTries);
             _displayOutput = [pool acquire:target device:[(RedNaviM2VDevice *)device rnHandle]
-                                    native:native];
+                                    native:native compare:NO];
             if (_displayOutput) {
                 colors[0].texture = _displayOutput.texture;
                 _finalPass = !native;
@@ -735,6 +774,9 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
 #endif
     if (![self rnCanEncode]) return nil;
     if (rn_m2v_blit_begin(_handle, g_err, sizeof(g_err))) { [self recordFailure:@(g_err)]; return nil; }
+    // Blit encoders do not go through rnBegin:. Even an apparently empty
+    // blit can carry resource synchronization or a fence.
+    _hasBlit = YES;
     RedNaviM2VBlitEncoder *enc = [RedNaviM2VBlitEncoder new];
     enc.commands = self;
     return enc;
@@ -743,10 +785,23 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
     (void)descriptor;
     return [self blitCommandEncoder];
 }
-- (CFTimeInterval)GPUStartTime { return _handle ? rn_m2v_command_gpu_start_time(_handle) : 0.0; }
-- (CFTimeInterval)GPUEndTime { return _handle ? rn_m2v_command_gpu_end_time(_handle) : 0.0; }
-- (CFTimeInterval)kernelStartTime { return _handle ? rn_m2v_command_kernel_start_time(_handle) : 0.0; }
-- (CFTimeInterval)kernelEndTime { return _handle ? rn_m2v_command_kernel_end_time(_handle) : 0.0; }
+// Synchronize only where the submit lane can relinquish an uncommitted
+// marker. Ordinary Metal clients retain their original timestamp path.
+- (CFTimeInterval)rnClock:(double (*)(const rn_m2v_command *))readClock {
+#if defined(RN_M2V_DCN_TARGETS) && (defined(RN_M2V_DESKTOP) || defined(RN_TEST_QUEUE_MARKERS))
+#ifdef RN_M2V_DESKTOP
+    if (rnSystemCompositor())
+#endif
+    {
+        @synchronized (self) { return _handle ? readClock(_handle) : 0.0; }
+    }
+#endif
+    return _handle ? readClock(_handle) : 0.0;
+}
+- (CFTimeInterval)GPUStartTime { return [self rnClock:rn_m2v_command_gpu_start_time]; }
+- (CFTimeInterval)GPUEndTime { return [self rnClock:rn_m2v_command_gpu_end_time]; }
+- (CFTimeInterval)kernelStartTime { return [self rnClock:rn_m2v_command_kernel_start_time]; }
+- (CFTimeInterval)kernelEndTime { return [self rnClock:rn_m2v_command_kernel_end_time]; }
 
 - (void)pushDebugGroup:(NSString *)name { (void)name; }
 - (void)popDebugGroup {}
@@ -868,6 +923,11 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
     if (_completed) dispatch_group_leave(_completed);
 }
 - (void)rnRetireSubmitted:(BOOL)submitted {
+#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
+    // Queue delay can overlap GPU execution. Measure the remaining host
+    // wait separately, without introducing a new wait or reading a fence.
+    const uint64_t wake = _times.queued ? rnTime() : 0;
+#endif
     if (submitted) [self rnAwaitRetirement];
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
     uint64_t retired = _times.queued ? rnTime() : 0;
@@ -918,7 +978,7 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
     }
     if (_published) dispatch_group_leave(_published);
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
-    if (retired && !self.error) rnObserveDisplay(_times,retired,rnTime());
+    if (retired && !self.error) rnObserveDisplay(_times,wake,retired,rnTime());
 #endif
     resources = nil;
     if (!first && ![_callbacks requiresOrderedDelivery]) {
@@ -938,8 +998,36 @@ typedef NS_ENUM(uint8_t, RNWaitPoint) { RNWaitScheduled, RNWaitPublished, RNWait
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
     if (_times.queued) _times.worker = rnTime();
 #endif
-    BOOL submitted = !self.error && [self rnSubmit];
-    BOOL scheduled = submitted && [self rnAwaitSchedule];
+    // Keep the normal ticket, scheduled handlers and serial retirement
+    // lane. A marker waits behind older GPU completions, but has no GPU
+    // timestamps of its own. Drop the uncommitted runtime reservation
+    // even when the caller retains the completed MTLCommandBuffer.
+    BOOL marker = NO;
+#if defined(RN_M2V_DCN_TARGETS) && (defined(RN_M2V_DESKTOP) || defined(RN_TEST_QUEUE_MARKERS))
+    if (!_encodedPass && !_hasBlit && !_hasEvent && !_current && !_frame &&
+        !_displayOutput && !_snapshotCandidate && !_localOutput && !_held &&
+        !_localSets && !_queue.rnSets.count && _handle && !self.error
+#ifdef RN_M2V_DESKTOP
+        && rnSystemCompositor()
+#endif
+#ifdef RN_M2V_FX314
+        && !RNM2VFXActive(_queue.device)
+#endif
+        ) {
+        rn_m2v_command *unused;
+        @synchronized (self) {
+            unused = _handle;
+            _handle = NULL;
+        }
+        rn_m2v_command_release(unused);
+#ifdef RN_M2V_DESKTOP
+        atomic_fetch_add_explicit(&rnEmptyMarkers,1,memory_order_relaxed);
+#endif
+        marker = YES;
+    }
+#endif
+    BOOL submitted = !marker && !self.error && [self rnSubmit];
+    BOOL scheduled = marker || (submitted && [self rnAwaitSchedule]);
 #if defined(RN_M2V_DESKTOP) && defined(RN_M2V_DCN_TARGETS)
     if (_times.queued) _times.scheduled = rnTime();
 #endif

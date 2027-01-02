@@ -9,8 +9,9 @@ icd=${2:?missing Lavapipe ICD path}
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 python3 -I tools/upstream.py check
 cargo build --locked --offline --lib
-work=$(mktemp -d "$CARGO_TARGET_DIR/host-pressure.XXXXXXXX")
-cp "$CARGO_TARGET_DIR/debug/librn_m2v.dylib" "$work/"
+source tools/test-workdir.sh
+rn_test_workspace "$CARGO_TARGET_DIR" host-pressure
+cp -c "$CARGO_TARGET_DIR/debug/librn_m2v.dylib" "$work/"
 clang -std=c11 -O2 -Wall -Wextra -Werror -Iplugin tests/host_pressure.c \
     "$work/librn_m2v.dylib" -o "$work/pressure"
 unset VK_LAYER_PATH VK_INSTANCE_LAYERS RN_VK_DIR RN_VK_ICD

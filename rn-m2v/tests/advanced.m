@@ -236,6 +236,7 @@ static int boundaries(id<MTLDevice> dev) {
 #include "device_checks.inc"
 int main(int argc,char **argv) {
     @autoreleasepool {
+        if (argc > 1 && !strcmp(argv[argc-1], "--disable-gpu")) --argc;
         BOOL bench=argc==3 && !strcmp(argv[2],"--bench-arguments");
         CHECK((argc==2 || bench) && [[NSBundle bundleWithPath:@(argv[1])] loadAndReturnError:NULL]);
         CHECK(!NSClassFromString(@"RedNaviMTLDevice"));

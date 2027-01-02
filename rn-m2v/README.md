@@ -2,6 +2,26 @@
 
 **RX 7600 已在原始 Mac Blue 桌面上確認 0.0.52 的大型 x420 快取重用。** 0.0.63 已在離屏測試中驗證像素、單一平面寫入及壓力解除後的重新匯入。可用 `RNMetalSourceSHA256` 識別建置來源，並檢查執行檔是否匯入 `rn_m2v_texture_import_planes`。此處的建置和離線驗證不安裝驅動、不改 EFI，也不重啟服務。原有 `stage/` 屬舊產物。
 
+## O+Connect 手機投屏
+
+以登入帳戶設定 `RN_M2V_OPLUS=1`，沿用 `tools/build-display.sh --vcn-root` 和現有桌面建置選項。桌面套件會記錄 `RNMetalOPlusCastUID` 和 `RNMetalOPlusCastRevision`。後續重建如需保留投屏支援，請沿用此選項。
+
+Odmf 建立視圖時會先呼叫 `MTLCopyAllDevices()`。在此之前就需註冊裝置，因此投屏不依賴解碼器或首幀。只匹配 `/Applications/O+Connect.app` 內的原裝 `手机投屏` 執行檔，核對登入帳戶、Developer ID 團隊 `4UW83339V3` 和識別碼 `com.oplus.Window`。主程式及 Electron 輔助程式沿用原有設定。系統 Metal 閘門和全域停用開關仍然生效。
+
+`/Users/Shared/rednavi-oplus-cast-off` 可單獨停用這條路徑。新啟動的投屏程序會重新檢查開關。若改動 `rednavi-deny` 或 `rednavi-on`，請重建以更新帳戶和控制檔快照。兩份清單都可使用投屏的程序名稱或識別碼，後者以 `!` 表示排除。
+
+`tools/check.sh` 檢查身份和控制檔。可給編譯後的 `tests/oplus_cast.m` 測試程式傳入投屏執行檔絕對路徑，比對本機投屏程式和主程式的簽章。實機驗收時在新投屏程序的系統日誌查找 `O+Connect cast Metal device ready`，再確認首幀和後續畫面更新。
+
+## 0.0.79 AppleGVA 編碼候選版
+
+沿用 0.0.78 的准入條件。只在符合條件的影片編碼程序中，當 RedNaviProbe 和 RedNaviAccel2 指向同一張非內建、非隧道連接的 RX 7600 時，Metal 才向 VideoToolbox 回報 PCIe 插槽位置。WindowServer 和原有桌面程序保留原本的裝置位置。使用主倉庫的 `make test-vt-driver-delay` 和 `make test-vt-driver-gpu` 驗證已安裝版本。這項變動無法強制系統接受指定的 Apple HEVC 編碼器或 Apple 低延遲速率控制。
+
+建置時設定 `RN_M2V_GVA=1` 會把目前登入帳戶的 UID 和影片控制檔快照寫入選用版本。若要讓 VideoToolbox 也能選用 RedNavi 的原生編碼器，須一併啟用 `RN_M2V_VT_ENCODERS=1`。兩者預設關閉。AppleGVA 另需 RedNavi 主倉庫的 Accel2 測試版和已簽署的 RedNaviVADriver。
+
+在 `/Users/Shared` 內，`rednavi-gva-service-on` 用於系統的 VTEncoderXPCService。一般程式還需要 `rednavi-gva-encode-on`。兩個檔案都須由建置時的登入帳戶持有、長度為零、權限為 0600，且不能是連結。服務會核對執行檔位置及擁有者，普通程式則會檢查初次裝置查詢是否由 VideoToolbox 的編碼請求觸發。原有排除名單仍然生效。
+
+使用 `RN_VT_GVA_DISABLE=1` 或 `/Users/Shared/rednavi-gva-off` 暫停這條額外的裝置探索路徑。`RN_VT_NATIVE_DISABLE=1` 只停用 RedNavi 原生編碼器登記。Metal 會在進程內快取裝置清單，驗收時請使用新進程。這項測試僅覆蓋 macOS 25G429 上已核對的呼叫方式和登入帳戶。
+
 ## 0.0.65 模擬器測試版
 
 預設關閉模擬器的裝置註冊。從 RedNavi 目錄建置選用版，沿用正式簽章流程。以下命令只在建置目錄建立候選版本。
@@ -46,12 +66,12 @@ Xcode 26.5／iOS 26.5 的 0.0.63 初版僅確認主機端 `SimRenderServer` 可�
 
 ## 大型 x420 桌布的合成快取
 
-本版的 `plugin/x420.h` 和 `src/abi/x420.rs` 保留單一 IOSurface 匯入，亮度和色彩各自使用獨立的緩衝區和版本記錄。首次匯入須由已啟用合成器預算的裝置以 ShaderRead 讀取完整平面。僅處理 32 至 64 MiB、兩個平面互不重疊的 x420。亮度為 R16，色彩為半寬半高的 RG16。兩者都支援 Unorm 及 Uint。一般應用程式、其他多平面格式、未通過幾何檢查或無法同時配置兩個副本時沿用共享記憶體。
+本版的 `plugin/x420.h` 和 `src/abi/x420.rs` 保留單一 IOSurface 匯入，亮度和色彩各自使用獨立的緩衝區和版本記錄。首次匯入須由已啟用合成器預算的裝置以 ShaderRead 讀取完整平面。兩個平面必須互不重疊。原有 32 至 64 MiB 的 x420 仍可使用快取。小於 32 MiB 的 x420 只有在尺寸為 3840 × 2160、亮度平面前有偏移，且兩個平面的列距都大於有效列寬時才可使用。這涵蓋佔 26.3 MiB 的 4K 桌布。相同布局的影片也可能符合條件，內容改變時仍須由寫入者更新 seed。亮度為 R16，色彩為半寬半高的 RG16。兩者都支援 Unorm 及 Uint。一般應用程式、其他多平面格式、未通過幾何檢查或無法同時配置兩個副本時沿用共享記憶體。
 
 每次提交依 IOSurface seed 決定是否更新。相同的非零版本能重用。零值或變更要重新傳輸。個別平面若被 blit 寫入，回寫範圍止於該平面最後一列的有效像素，不能覆蓋另一個平面。兩個平面都不具備局部回寫或直接顯示資格。原來的單平面政策和 512 MiB 合成器預算不變。
 
 - `make test-m2v-p0` 會驗證配置範圍、重疊和溢位拒絕、版本重用及失敗重試，並用合成的雙平面 IOSurface 驗證含邊界填補的偏移。
-- `rn_m2v_ws_compositor /絕對路徑/RedNaviM2VDriver.bundle --x420` 僅供備妥復原措施的離屏 GPU 測試。它檢查兩個副本、首尾像素、穩定版本無重傳、編碼後 CPU 修改及單獨亮度回寫。主機測試只編譯這個程式。
+- `rn_m2v_ws_compositor /絕對路徑/RedNaviM2VDriver.bundle --x420` 僅供備妥復原措施的離屏 GPU 測試。它用 5632 × 3524 和 3840 × 2160 兩種布局檢查兩個副本、首尾像素、穩定版本無重傳、編碼後 CPU 修改及單獨亮度回寫。主機測試只編譯這個程式。
 - `x420_reuse_refresh` 依序記錄每段期間重用和要求更新的平面次數。比對同一桌布、解析度及動畫的 `shared_copy`、`managed_in`、`queued` 和每秒確認切換畫面的次數。兩個計數都為零時，沒有觀察到合格的平面使用。
 
 2026-12-27 在 RX 7600、1920×1080、100 Hz 下，兩版都以原始 Mac Blue 執行同一個小型 Core Animation 動畫，關閉所有臨時桌布。登入後使用 WindowServer 日誌的 senderImageUUID 辨認實際版本。本機正常登出後仍執行 0.0.50，重新開機才載入 0.0.52。
@@ -79,6 +99,7 @@ Xcode 26.5／iOS 26.5 的 0.0.63 初版僅確認主機端 `SimRenderServer` 可�
 - `tests/metal_coverage.m` 將必需和可選的協定方法、實作類別與呼叫規約核對結果寫入 `metal-coverage.json`。macOS 26.7.4 上的 30 個協定共 760 組，合併重複名稱後有 557 個 selector。這包含系統父類別的方法和明確回報不支援的入口。每個方法能否執行應另看功能測試。
 - `tests/runtime_entries.py` 逐一呼叫預設版全部 227 個匯出函式，檢查空控制代碼、錯誤緩衝區、輸出指標和回收回呼。兩份 `*-entries.json` 另列出各自真正引用的函式。`tests/encoder_boundaries.m` 針對 5 個命令協定的 253 組方法驗證錯誤處理與空操作，記錄到 `encoder-boundaries.json`。這些測試不提交 GPU 命令。
 - `--fx-header plugin/fx314.h` 使用獨立的 FX 標頭。這項檢查涵蓋 `fx314` 選配版額外的 `rn_m2v_fx_device`，不能用它推斷預設版已啟用 MetalFX。預設版不載入顯示輸出傳輸庫。`make mtl-m2v-p0` 的產物在主倉庫 `build/Release/m2v-p0/unsigned`。
+- 主機、輸出與壓力測試只會清理本次產生的暫存檔。JSON、覆蓋率報告及 `result.log` 會保留在測試列出的目錄。上游試跑會保留 `target/trials/<版本>/` 內的報告，並清除試跑專用的 Cargo 建置檔。設定 `RN_M2V_KEEP_TEST_ARTIFACTS=1` 可保留測試檔案供除錯。`test-native-output.sh` 和 `test-scanout.sh` 的 `--build-only` 會保留可執行檔和所需的程式庫。
 - `RN_M2V_COVERAGE=1 make test-m2v` 使用 LLVM 量測主機測試中實際跑過的離屏版 Objective-C 函式。輸出的 `host-coverage/index.html` 可逐個檔案檢查未命中的行和分支。Rust 內部、桌面專用程式碼與實機操作不在此統計內。
 - `device_boundaries.inc` 使用 runtime 的配置統計回報 `currentAllocatedSize`，包含記憶體池保留的空閒區段。裝置端可在 CPU 做像素與圖塊的區域換算。沒有對應後端的物件建立請求會直接拒絕，避免傳回系統父類別的異種資源。
 - `tests/advanced.m`、`tests/reflection.m` 及 Rust 單元測試會檢查緩衝區寫入、錯誤處理、駐留快照、巢狀資源及跨語言資料結構。離線轉譯測試還覆蓋 mesh、曲面細分、間接命令和可見函式表。需要獨立 GPU 驗收時，離屏程式的 `--extended` 選項會額外核對共用 heap、駐留集合、反射及間接 compute 回讀。建置時只編譯此程序。
@@ -127,6 +148,8 @@ cargo run --release --offline --locked --bin rn_m2v_ws_shaders -- \
 
 ## 顯示交接與候選版
 
+0.0.94 整合上游 `8ae20d2a` 和 Darwin 的 RADV 快取佇列修正。以 `RN_M2V_VK_DIR` 指定修正過的 RADV，已驗證版本的 x86_64 UUID 為 `A15A1EE8-574F-3EFA-BB7C-F279D8F4B2C6`。建置會拒絕已知可能在裝置釋放時卡住的舊版本。兩份 bundle 各自在 Info.plist 記錄 `RNMetalRADVUUID` 和 `RNMetalRADVSHA256`，後者按包內最終檔案計算。重新簽署時以建置腳本產生新候選版。
+
 ```bash
 bash tools/build-display.sh --sign
 ```
@@ -134,7 +157,7 @@ bash tools/build-display.sh --sign
 可用 `RN_M2V_VK_DIR` 指定已簽署 RADV 所在目錄，用 `RN_M2V_LOADER` 指定雜湊匹配的 Vulkan loader。這個命令使用本機 RedNavi 的三層憑證及 `rcodesign 0.29.0`，只簽新建的候選副本，預設放在 `target/display.*/`。先簽 vk 與 MacOS 下的 dylib，再排除已簽過的 dylib 並封裝外層。封裝後逐一核對憑證鏈和 runtime 雜湊。未指定 `--sign` 時不讀簽名金鑰。兩個版本都使用已核對雜湊的 Khronos loader 和同包 RADV；透過上游 `Instance::with_drivers` 的 exclusive direct loading 選擇 ICD，避免使用排除 WindowServer 的系統 passthrough shim，不改全域環境。實機請使用同目錄的 `rn_m2v_floor`，而非舊版 `src/bin` 的硬編碼路徑。
 
 - `RedNaviM2VDriver.bundle` 給獨立的 `rn_m2v_plugin_test`、`rn_m2v_ws_probe`、`rn_m2v_ws_compositor`。每個程式都以側載 bundle 的絕對路徑為參數。`metadata/rn_m2v_ws_probe` 及 `coverage/rn_m2v_ws_probe` 僅檢查方法與類別，不開裝置。
-- `RedNaviMTLDriver.bundle` 是 `RN_M2V_DESKTOP` 候選版，要求 RedNaviAccel2 服務和 `RedNaviMetalGate=2`。桌面版接受系統 WindowServer 映像，選用解碼版另接受 Chrome 的 GPU 輔助程序。
+- `RedNaviMTLDriver.bundle` 是 `RN_M2V_DESKTOP` 候選版，要求 RedNaviAccel2 服務和 `RedNaviMetalGate=2`。從 0.0.93 起，一般登入使用者的應用程式預設可用 Metal。開機和驗證程序仍受保護。WindowServer、模擬器及其他專用服務保留原有檢查。
 - `plugin/game_client.h` 讓非 root 執行的 `/Applications/Roblox.app/Contents/MacOS/RobloxPlayer` 在 HUD 和 MetalFX 都關閉時使用 Metal。主程式須通過 Apple 簽章、識別碼 `com.roblox.RobloxPlayer` 和團隊 `2CFABCH843` 檢查。選單列及安裝程式不符合這條規則。類別註冊和建立裝置時都檢查停用和拒絕檔案。可將 App 路徑傳給 `tests/game_client.m` 編譯出的測試程式核對簽章，不會啟動遊戲。
 - `plugin/commands.m` 保留 enqueue 次序，在每個 queue 的工作序列中依序提交及等待上游，使用另一條序列執行使用者回呼。`commitAndWaitUntilSubmitted` 等待 IOSurface 發布；`waitUntilCompleted` 在回呼外也等待完成回呼。`plugin/display.m` 對 render store 和 blit 的 IOSurface 目的地去重，完成後以寫入解鎖更新 seed；不把讀取當作寫入。drawable 的三種 present 請求延到成功完成後執行。失敗不呼叫 drawable；多表面發布不是原子交易。
 - 沒有需要延後釋放的資源索引或共享副本時，上游可直接完成回收。Metal 仍會按原來的佇列交付回呼。預設佇列若從未交給用戶端，也從未排入回呼，沒有處理程式的命令可在回收時直接結束等待。自訂佇列及已交給用戶端的預設佇列保留排隊次序。
@@ -165,7 +188,11 @@ WindowServer 每約 12 秒記錄一次彙總。`mirror_MiB_now_peak` 是當前�
 bash tools/build-display.sh --sign --vcn-root ../RedNavi_navi33
 ```
 
-只有桌面版包含 `librn_vcn.dylib` 和 FFmpeg 相依庫。建置時先簽署全部 `Resources/vk/*.dylib`，再簽署 `MacOS/*.dylib` 和 bundle。Chrome 的 GPU 輔助程序通過角色、服務與控制檔檢查後，從同一個 bundle 載入解碼器並非同步註冊。WindowServer 不開啟視訊佇列。建立 `/Users/Shared/rednavi-chrome-off` 可停用新啟動的 Chrome 輔助程序的這條路徑。修改現有 `rednavi-deny` 或 `rednavi-on` 清單後，需重新建置以核對適用於 Chrome 的決定。更新 bundle 後需完整退出再開啟 Chrome。
+只有桌面版包含 `librn_vcn.dylib` 和 FFmpeg 相依庫。建置時先簽署全部 `Resources/vk/*.dylib`，再簽署 `MacOS/*.dylib` 和 bundle。一般應用程式及 Chromium、Electron、CEF 的 GPU 輔助程序通過檢查後會非同步註冊支援的 VCN 解碼器。首次建立解碼實例才開啟獨立的 Vulkan 裝置。WindowServer 不註冊影片解碼器。
+
+`/Users/Shared/rednavi-off` 停用 Metal 和解碼。將執行檔名稱逐行寫入 `rednavi-deny`，或在 `rednavi-on` 用 `!名稱` 排除程序。兩個檔案都位於 `/Users/Shared`。一般程序在准入時讀取現有清單。只可查詢檔案屬性的沙盒程序依賴建置時的排除摘要，清單變更後需重建。變更後應重開受影響的 App。
+
+`RN_VT_DECODER_REGISTER=0`、`--disable-accelerated-video-decode` 或 `/Users/Shared/rednavi-vt-decoder-off` 可單獨停用解碼。原有的 `/Users/Shared/rednavi-chrome-off` 仍停用 Chrome GPU 輔助程序的准入。
 
 在建置輸出的 `target/display.*/` 內，分別用新程序執行下列實機測試。RADV 會保留同一程序已協商的最低介面版本，個別測試無法發現解碼器先協商到 v5 導致 Metal 初始化失敗的問題。
 

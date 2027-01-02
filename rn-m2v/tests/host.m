@@ -72,6 +72,7 @@ static BOOL rn_test_supports_family(id obj, SEL cmd, MTLGPUFamily fam) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        if (argc > 1 && !strcmp(argv[argc-1], "--disable-gpu")) --argc;
         CHECK(argc == 2);
         setenv("RN_METAL_REQUEST", "1", 1);
         setenv("RN_METAL_COMPUTE", "1", 1);
@@ -142,6 +143,16 @@ int main(int argc, char **argv) {
         CHECK(planes.pitches[0] == 11584 && planes.pitches[1] == 11584);
         CHECK(IOSurfaceUnlock(padded, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
         CFRelease(padded);
+
+        IOSurfaceRef uhd = rn_x420_uhd_fixture();
+        CHECK(uhd && IOSurfaceLock(uhd, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
+        CHECK(rn_x420_layout(uhd, IOSurfaceGetBaseAddress(uhd), &planes));
+        CHECK(planes.width == 3840 && planes.height == 2160);
+        CHECK(planes.offsets[0] == 568256 && planes.offsets[1] == 18696320);
+        CHECK(planes.pitches[0] == 8000 && planes.pitches[1] == 8000);
+        CHECK(IOSurfaceGetAllocSize(uhd) == 27622144);
+        CHECK(IOSurfaceUnlock(uhd, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess);
+        CFRelease(uhd);
 
         // Verify rn_host_range_writable accurately detects read-only shared
         // memory mappings (CoreAnimation r--/r-- SM=SHM) vs writable pages.

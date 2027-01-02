@@ -16,13 +16,20 @@ static BOOL checkX420(id<MTLDevice> dev, IOSurfaceRef s) {
     id<MTLBuffer> staging = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
     if (!s || !q || !staging.contents) return NO;
     if (IOSurfaceLock(s, 0, NULL)) return NO;
+    rn_m2v_x420_layout layout = {0};
+    BOOL valid = rn_x420_layout(s, IOSurfaceGetBaseAddress(s), &layout);
     memset(IOSurfaceGetBaseAddress(s), 0x5a, IOSurfaceGetAllocSize(s));
-    if (IOSurfaceUnlock(s, 0, NULL)) return NO;
+    if (IOSurfaceUnlock(s, 0, NULL) || !valid) return NO;
+    const uint64_t row = 2ull * layout.width;
+    const uint64_t yBytes = (layout.height - 1) * layout.pitches[0] + row;
+    const uint64_t uvLast = (layout.height / 2 - 1) * layout.pitches[1] + row - 4;
+    if (layout.offsets[0] + yBytes >= layout.offsets[1]) return NO;
+    printf("x420 layout=%ux%u\n", layout.width, layout.height);
     id<MTLTexture> planes[2];
     for (int i = 1; i >= 0; --i) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:i ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm
-            width:5632 >> i height:3524 >> i mipmapped:NO];
+            width:layout.width >> i height:layout.height >> i mipmapped:NO];
         d.usage = MTLTextureUsageShaderRead;
         planes[i] = [dev newTextureWithDescriptor:d iosurface:s plane:i];
         if (!planes[i]) return NO;
@@ -46,7 +53,7 @@ static BOOL checkX420(id<MTLDevice> dev, IOSurfaceRef s) {
         if (frame == 2) {
             if (IOSurfaceLock(s, 0, NULL)) return NO;
             uint8_t *uv = IOSurfaceGetBaseAddressOfPlane(s, 1);
-            memset(uv + 1761 * 11584 + 11260, 0x23, 4);
+            memset(uv + uvLast, 0x23, 4);
             if (IOSurfaceUnlock(s, 0, NULL)) return NO;
         }
         uint32_t seed = IOSurfaceGetSeed(s);
@@ -59,8 +66,9 @@ static BOOL checkX420(id<MTLDevice> dev, IOSurfaceRef s) {
         rn_m2v_target_stats after;
         if (counters(device, &after)) return NO;
         uint64_t uploaded = after.managed_bytes - prior.managed_bytes;
-        printf("x420 frame=%d managed_bytes=%llu\n", frame, (unsigned long long)uploaded);
-        if (frame % 2 ? uploaded != 0 : uploaded < 5632ull * 3524 * 3) return NO;
+        printf("x420 frame=%d managed_bytes=%llu over_bytes=%llu\n", frame,
+               (unsigned long long)uploaded, (unsigned long long)(after.over_bytes - prior.over_bytes));
+        if (frame % 2 ? uploaded != 0 : uploaded < row * layout.height * 3 / 2) return NO;
         prior = after;
         for (int slot = 0; slot < 4; ++slot) {
             uint8_t want = frame >= 2 && slot == 3 ? 0x23 : 0x5a;
@@ -78,11 +86,11 @@ static BOOL checkX420(id<MTLDevice> dev, IOSurfaceRef s) {
     [cb commit]; [cb waitUntilCompleted];
     rn_m2v_output_usage usage = {0};
     if (cb.error || ![(id<RNM2VQueueHandoff>)cb rnOutputUsage:&usage] ||
-        usage.mirrored != 1 || usage.export_bytes != 3523 * 11584 + 11264) return NO;
+        usage.mirrored != 1 || usage.export_bytes != yBytes) return NO;
     if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL)) return NO;
     const uint8_t *y = IOSurfaceGetBaseAddressOfPlane(s,0), *uv = IOSurfaceGetBaseAddressOfPlane(s,1);
     BOOL good = y[0] == 0x7c && y[1] == 0x7c && y[2] == 0x5a &&
-        y[3523*11584+11264] == 0x5a && uv[0] == 0x5a && uv[1761*11584+11260] == 0x23;
+        y[yBytes] == 0x5a && uv[0] == 0x5a && uv[uvLast] == 0x23;
     return !IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) && good;
 }
 

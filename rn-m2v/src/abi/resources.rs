@@ -110,9 +110,17 @@ impl DeviceHandle {
                 retired.push(old);
             }
         }
-        // Releasing an imported block can run an external release callback.
-        // Keep it outside the cache lock. The runtime controls GPU retirement.
-        !retired.is_empty()
+        if retired.is_empty() {
+            return false;
+        }
+        // Drop the last cache references before draining deferred frees. Both
+        // can run external callbacks, so neither may hold the cache lock.
+        // Only the allocation-pressure path pays for this. In-flight blocks
+        // stay with the runtime until their work completes.
+        drop(retired);
+        #[cfg(not(m2v_legacy_imports))]
+        self.device.free_given_back();
+        true
     }
 
     unsafe fn import_pages(
@@ -313,6 +321,8 @@ pub unsafe extern "C" fn rn_m2v_buffer_new_with_storage(
             .new_buffer(block.id, offset, len, Some(0))
             .map_err(|e| format!("buffer: {e}"))?;
         Ok(BufferHandle {
+            #[cfg(feature = "corner-aa")]
+            corner: None,
             buffer,
             _block: block,
         })
@@ -503,6 +513,8 @@ pub unsafe extern "C" fn rn_m2v_buffer_from_host_owned(
             .new_buffer(block.id, 0, len, None)
             .map_err(|e| format!("import buffer: {e}"))?;
         Ok(BufferHandle {
+            #[cfg(feature = "corner-aa")]
+            corner: None,
             buffer,
             _block: block.into(),
         })
@@ -1743,6 +1755,8 @@ pub unsafe extern "C" fn rn_m2v_heap_buffer(
         .new_heap_buffer(h.range, off, len)
         .map_or(std::ptr::null_mut(), |buffer| {
             Box::into_raw(Box::new(BufferHandle {
+                #[cfg(feature = "corner-aa")]
+                corner: None,
                 buffer,
                 _block: h.storage.clone().into(),
             }))
@@ -2001,6 +2015,27 @@ mod cache_tests {
             let active = import(1);
             let idle = import(2);
             assert!(!device.reclaim_imports());
+            // Complete a submission after the imports so an unused mapping
+            // is eligible for release. A second open recording keeps normal
+            // background frees deferred during the allocation retry.
+            #[cfg(not(m2v_legacy_imports))]
+            let recording = {
+                let gpu = &device.device;
+                let queue = gpu.new_command_queue(2).unwrap();
+                let block = gpu.take_block(MemoryClass::Shared, 4096).unwrap();
+                let buffer = gpu.new_buffer(block.id, 0, 4096, None).unwrap();
+                let record = || {
+                    let cmd = queue.command_buffer().unwrap();
+                    let mut blit = cmd.blit_command_encoder().unwrap();
+                    blit.fill_buffer(&buffer, 0..4096, 0).unwrap();
+                    blit.end_encoding();
+                    cmd
+                };
+                let first = record();
+                first.commit().unwrap();
+                first.wait_until_completed().unwrap();
+                record()
+            };
             rn_m2v_texture_release(idle);
             let check = |entries: usize| {
                 let cache = device.host_cache.lock().unwrap();
@@ -2020,6 +2055,8 @@ mod cache_tests {
                         })
                     } else {
                         check(1);
+                        #[cfg(not(m2v_legacy_imports))]
+                        assert_eq!(device.device.counters().gauges().import_bytes, 65536);
                         Ok(import(3))
                     }
                 },
@@ -2027,6 +2064,8 @@ mod cache_tests {
             )
             .unwrap();
             assert_eq!(tries, 2);
+            #[cfg(not(m2v_legacy_imports))]
+            drop(recording);
             check(2);
             rn_m2v_texture_release(active);
             rn_m2v_texture_release(new);

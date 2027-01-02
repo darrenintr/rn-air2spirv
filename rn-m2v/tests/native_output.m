@@ -82,6 +82,26 @@ int rn_target_finish(struct rn_target_link *link, struct rn_target_ticket ticket
     ready++;
     return 1;
 }
+#ifdef RN_M2V_DAMAGE
+// The fixture rotates independent VRAM slots. Its front is the last
+// successfully published slot, including when the host seed changed.
+static unsigned measuredTicket, measuredWords;
+int rn_target_begin_compare(struct rn_target_link *link, uint32_t id, const uint64_t *addresses,
+                            struct rn_target_ticket *ticket, unsigned *reference) {
+    *reference = RN_TARGET_MAX_SLOTS;
+    if (!rn_target_begin_wide(link,id,addresses,ticket)) return 0;
+    if (ready && lastReady!=ticket->slot && !getenv("RN_TEST_NO_DAMAGE")) *reference=lastReady;
+    return 1;
+}
+int rn_target_finish_compared(struct rn_target_link *link, struct rn_target_ticket ticket, uint32_t seed,
+                              unsigned words) {
+    REQUIRE(words<=RN_TARGET_DAMAGE_LIMIT);
+    if (!rn_target_finish(link,ticket,seed,1)) return 0;
+    measuredTicket=ready;
+    measuredWords=words;
+    return 1;
+}
+#endif
 static void finish(id<MTLCommandBuffer> b) {
     [b commit];
     [b waitUntilCompleted];
@@ -166,10 +186,73 @@ static void checkSurfacePitch(id<MTLDevice> device, NSUInteger w, NSUInteger h, 
     printf("IOSurface %lux%lu pitch %lu, linear %lu: upload + render-store passed\n",
            (unsigned long)w,(unsigned long)h,(unsigned long)pitch,(unsigned long)linear);
 } }
+#ifdef RN_TEST_CORNER_AA
+#include "corner_pass.inc"
+#include "corner_delta.inc"
+#endif
+#ifdef RN_TEST_QUEUE_MARKERS
+@protocol RNTestRuntimeHandle
+- (rn_m2v_command *)handle;
+@end
+
+static void checkQueueMarkers(id<MTLDevice> device) {
+    id<MTLCommandQueue> q = [device newCommandQueue];
+    id<MTLBuffer> mem = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    REQUIRE(q && mem && mem.contents);
+    id<MTLCommandBuffer> producer = [q commandBuffer];
+    id<MTLBlitCommandEncoder> copy = [producer blitCommandEncoder];
+    REQUIRE(copy);
+    [copy fillBuffer:mem range:NSMakeRange(0,4096) value:0x6b];
+    [copy endEncoding];
+    id<MTLCommandBuffer> marker = [q commandBuffer];
+    __block unsigned order = 0;
+    [producer enqueue];
+    [marker enqueue];
+    [marker addScheduledHandler:^(id<MTLCommandBuffer> c) {
+        REQUIRE(c.status >= MTLCommandBufferStatusScheduled && !c.error && !order);
+        order = 1;
+    }];
+    [marker addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        REQUIRE(order == 1 && c.status == MTLCommandBufferStatusCompleted);
+        REQUIRE(producer.status == MTLCommandBufferStatusCompleted && !producer.error);
+        order = 2;
+    }];
+    [marker commit];
+    [producer commit];
+    [marker waitUntilCompleted];
+    REQUIRE(order == 2 && !marker.error);
+    REQUIRE([(id<RNTestRuntimeHandle>)producer handle] && ![(id<RNTestRuntimeHandle>)marker handle]);
+    REQUIRE(marker.GPUStartTime==0 && marker.GPUEndTime==0);
+    for (size_t i=0;i<4096;i++) REQUIRE(((uint8_t*)mem.contents)[i]==0x6b);
+    id<MTLEvent> event=[device newEvent];
+    id<MTLCommandBuffer> signal=[q commandBuffer];
+    REQUIRE(event && signal);
+    [signal encodeSignalEvent:event value:1];
+    finish(signal);
+    REQUIRE([(id<RNTestRuntimeHandle>)signal handle]);
+    id<MTLCommandBuffer> wait=[q commandBuffer];
+    [wait encodeWaitForEvent:event value:1];
+    finish(wait);
+    REQUIRE([(id<RNTestRuntimeHandle>)wait handle]);
+    // Keep more completed markers alive than the runtime queue limit.
+    NSMutableArray *retained=[NSMutableArray array];
+    for (unsigned i=0;i<96;i++) {
+        id<MTLCommandBuffer> item=[q commandBuffer];
+        REQUIRE(item);
+        finish(item);
+        REQUIRE(![(id<RNTestRuntimeHandle>)item handle]);
+        [retained addObject:item];
+    }
+    printf("queue markers 97, retained 96, ordered callbacks, blit and event submits passed\n");
+}
+#endif
 int main(int argc,const char **argv) { @autoreleasepool {
     REQUIRE(argc==3);
     id<MTLDevice,RNScanoutTestDevice> device=rn_open_test_device(argv[1],argv[2]);
     REQUIRE(device);
+#ifdef RN_TEST_QUEUE_MARKERS
+    checkQueueMarkers(device);
+#endif
     id<RNTestDeviceLimits> caps=(id)device;
     NSUInteger align=caps.minConstantBufferAlignmentBytes;
     REQUIRE(!caps.supportsMemorylessRenderTargets && align>=256 && !(align&(align-1)));
@@ -347,6 +430,10 @@ int main(int argc,const char **argv) { @autoreleasepool {
         if (i==2 || i==7) REQUIRE(!usage.region_bytes && usage.export_bytes>=7680*1080);
         else REQUIRE(usage.region_bytes==patchBytes && usage.export_bytes==usage.region_bytes);
     }}
+#ifdef RN_TEST_CORNER_AA
+    checkCorners(q,pass,pattern,pso);
+    checkDelta(q,pass,pattern,pso);
+#endif
     free(pattern);
 #endif
     CFRelease(surface);

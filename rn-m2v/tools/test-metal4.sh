@@ -44,7 +44,7 @@ if [[ $platform != Darwin || ${1:-} == --portable ]]; then
     # temporary directory. Keep the adapter's exact lock and upstream inputs,
     # with no Apple build.rs, loader, probe or edits to either checkout.
     if [[ -n ${RN_M2V_METAL4_SOURCE:-} ]]; then
-        pin=dd023e0effed020921639f3ac2a0729971b63fd1
+        pin=$(python3 -I tools/upstream.py pin)
         source_dir=$(cd "$RN_M2V_METAL4_SOURCE" && pwd -P)
         head=$(git -C "$source_dir" rev-parse HEAD)
         root=$(git -C "$source_dir" rev-parse --show-toplevel)

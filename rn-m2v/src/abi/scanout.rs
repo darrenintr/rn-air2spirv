@@ -35,7 +35,7 @@ pub unsafe extern "C" fn rn_m2v_target_counters(
 }
 
 fn make_target(
-    device: &Device,
+    handle: &DeviceHandle,
     width: u32,
     height: u32,
     pitch: u64,
@@ -43,6 +43,7 @@ fn make_target(
     if (width, height, pitch) != (1920, 1080, 7680) {
         return Err("unsupported BGRA8 layout".into());
     }
+    let device = &handle.device;
     let raw = device.raw();
     let p = unsafe {
         raw.instance
@@ -98,6 +99,8 @@ fn make_target(
     };
     Ok((
         BufferHandle {
+            #[cfg(feature = "corner-aa")]
+            corner: corner_aa::Pass::for_target(handle),
             buffer,
             _block: block.into(),
         },
@@ -128,7 +131,7 @@ pub unsafe extern "C" fn rn_m2v_target_new(
     let Some(device) = device.as_ref() else {
         return fail(err, errlen, "device is null");
     };
-    match make_target(&device.device, width, height, pitch) {
+    match make_target(device, width, height, pitch) {
         Ok((buf, tex)) => {
             *buffer = Box::into_raw(Box::new(buf));
             *texture = Box::into_raw(Box::new(tex));

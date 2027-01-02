@@ -19,3 +19,22 @@ static inline IOSurfaceRef rn_x420_fixture(void) {
         (id)kIOSurfacePlaneInfo:planes
     });
 }
+
+// UHD layout with a leading border and row padding on both planes.
+static inline IOSurfaceRef rn_x420_uhd_fixture(void) {
+    NSArray *planes = @[
+        @{(id)kIOSurfacePlaneWidth:@3840, (id)kIOSurfacePlaneHeight:@2160,
+          (id)kIOSurfacePlaneBytesPerElement:@2, (id)kIOSurfacePlaneBytesPerRow:@8000,
+          (id)kIOSurfacePlaneBase:@64, (id)kIOSurfacePlaneOffset:@568256,
+          (id)kIOSurfacePlaneSize:@18416064},
+        @{(id)kIOSurfacePlaneWidth:@1920, (id)kIOSurfacePlaneHeight:@1080,
+          (id)kIOSurfacePlaneBytesPerElement:@4, (id)kIOSurfacePlaneBytesPerRow:@8000,
+          (id)kIOSurfacePlaneBase:@18416128, (id)kIOSurfacePlaneOffset:@18696320,
+          (id)kIOSurfacePlaneSize:@9200064}
+    ];
+    return IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@3840, (id)kIOSurfaceHeight:@2160,
+        (id)kIOSurfacePixelFormat:@(0x78343230), (id)kIOSurfaceAllocSize:@27622144,
+        (id)kIOSurfacePlaneInfo:planes
+    });
+}

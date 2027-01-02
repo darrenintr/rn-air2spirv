@@ -108,6 +108,12 @@ int main(int argc, char **argv) {
             BOOL ok = s && (recovery ? checkX420Recovery(device, s) : checkX420(device, s));
             if (s) CFRelease(s);
             if (!ok) return fail(@"x420 plane mirror, refresh or publication failed");
+            if (!recovery) {
+                IOSurfaceRef uhd = rn_x420_uhd_fixture();
+                ok = uhd && checkX420(device, uhd);
+                if (uhd) CFRelease(uhd);
+                if (!ok) return fail(@"UHD x420 plane mirror, refresh or publication failed");
+            }
             puts("x420 two-plane reads, late edit and isolated luma write passed");
             return 0;
         }

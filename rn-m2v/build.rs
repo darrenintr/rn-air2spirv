@@ -10,10 +10,25 @@ fn main() {
         "translator and runtime must use the same full revision"
     );
     println!("cargo:rustc-env=M2V_REV={pin}");
+    // Keep upstream.py restore usable with the previous, pre-deferred-free API.
+    println!("cargo:rustc-check-cfg=cfg(m2v_legacy_imports)");
+    if pin == "dd023e0effed020921639f3ac2a0729971b63fd1" {
+        println!("cargo:rustc-cfg=m2v_legacy_imports");
+    }
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed=SDKROOT");
     println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@loader_path/librn_m2v.dylib");
     let out = std::env::var("OUT_DIR").unwrap();
+    if std::env::var_os("CARGO_FEATURE_CORNER_AA").is_some() {
+        let source = "shaders/corner_aa.metal";
+        println!("cargo:rerun-if-changed={source}");
+        let status = std::process::Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "-std=metal3.0", source, "-o"])
+            .arg(format!("{out}/corner_aa.metallib"))
+            .status()
+            .expect("Metal toolchain required for the experimental corner-aa feature");
+        assert!(status.success(), "corner AA shader failed to compile");
+    }
     let status = std::process::Command::new("clang")
         .args([
             "-c",

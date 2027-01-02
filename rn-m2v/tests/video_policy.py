@@ -51,7 +51,44 @@ with TemporaryDirectory() as t:
             pass
         else:
             raise AssertionError('refuse system and other Simulator users')
+    assert 'RN_OPLUS' not in api['header'](Path(t))
+    if os.getuid() >= 501 and os.getuid() == os.geteuid():
+        def cast_allowed(which):
+            config = api['header'](Path(t), oplus_uid=os.getuid())
+            assert 'RN_M2V_OPLUS_UID' in config and '手机投屏' not in config
+            return next(s for s in config.splitlines() if 'RN_OPLUS_'+which in s).endswith(', 1ULL }')
+        on = Path(t)/'rednavi-on'
+        parent = 'O+Connect\nO+Connect Helper\nO+Connect Helper (GPU)\n'
+        p.write_text(parent)
+        assert cast_allowed('DENY')
+        for name in ('手机投屏', 'com.oplus.Window', '*'):
+            p.write_text(parent + name + ' # disabled\n')
+            assert not cast_allowed('DENY')
+            on.write_text('!' + name + '\n')
+            assert not cast_allowed('ON')
+        on.unlink()
+    for uid in (0, os.getuid()+1):
+        try:
+            api['header'](Path(t), oplus_uid=uid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('refuse system and other O+Connect users')
     assert 'RN_STARDESK' not in api['header'](Path(t))
+    assert 'RN_GVA' not in api['header'](Path(t))
+    if os.getuid() >= 501 and os.getuid() == os.geteuid():
+        for name in ('VTEncoderXPCService', 'com.apple.coremedia.videoencoder'):
+            p.write_text(name + '\n')
+            config = api['header'](Path(t), gva_uid=os.getuid())
+            assert next(s for s in config.splitlines() if 'RN_GVA_DENY' in s).endswith(', 0ULL }')
+            assert name not in config and 'RN_M2V_GVA_UID' in config
+    for uid in (0, os.getuid()+1):
+        try:
+            api['header'](Path(t), gva_uid=uid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('refuse system and other GVA users')
     if os.getuid() >= 501 and os.getuid() == os.geteuid():
         for name in ('StarDesk', 'StarDeskServer', 'com.stardesk.server'):
             p.write_text(name + '\n')

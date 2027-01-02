@@ -117,7 +117,7 @@ cc -Wall -Wextra -Werror tests/video_client.c -o /tmp/rn_client && /tmp/rn_clien
 
 ### 2. macOS 主機，無 GPU
 
-先依 [README.md](README.md) 準備目前鎖定的 `steelbrain/metal2vulkan@dd023e0effed020921639f3ac2a0729971b63fd1` 和離線 Cargo 快取。已經有正確快照時只需 `check`。本流程需要與原專案相符的 Apple SDK、xcrun、Apple frameworks 和 Rust 工具鏈。
+先依 [README.md](README.md) 準備 `steelbrain/metal2vulkan` 和離線 Cargo 快取。用 `python3 -I tools/upstream.py pin` 查看目前鎖定的完整 SHA。已有正確快照時只需 `check`。本流程需要與原專案相符的 Apple SDK、xcrun、Apple frameworks 和 Rust 工具鏈。
 
 ```sh
 # 從 rn-air2spirv/rn-m2v/ 開始，source 指向已含指定 commit 的本機 Git 庫

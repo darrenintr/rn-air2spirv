@@ -2142,11 +2142,11 @@ static dispatch_data_t rn_map_system_library(NSString *path) {
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
 
 - (BOOL)supportsFamily:(MTLGPUFamily)family {
-#if defined(RN_M2V_DESKTOP) && defined(RN_M2V_VCN)
+#ifdef RN_M2V_DESKTOP
     // The Chromium Metal backend uses the Mac family profile, not the Apple
     // tiled-GPU families. Keep the existing compositor capability selection.
-    extern BOOL rn_m2v_chrome_client(void);
-    if (rn_m2v_chrome_client() && self.rnHandle && !self.hasUnifiedMemory &&
+    extern BOOL rn_m2v_chromium_gpu(void);
+    if (rn_m2v_chromium_gpu() && self.rnHandle && !self.hasUnifiedMemory &&
         self.maxThreadgroupMemoryLength >= 32768 && self.readWriteTextureSupport >= MTLReadWriteTextureTier2)
         return family == MTLGPUFamilyMac1 || family == MTLGPUFamilyMac2;
 #else

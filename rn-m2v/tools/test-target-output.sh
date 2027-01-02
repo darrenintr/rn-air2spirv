@@ -10,8 +10,9 @@ case "$#:${1:-}" in
 esac
 cd "$(dirname "$0")/.."
 target=${CARGO_TARGET_DIR:-$PWD/target}
-work=$(mktemp -d "$target/output-test.XXXXXXXX")
-cp "$target/debug/librn_m2v.dylib" "$work/"
+source tools/test-workdir.sh
+rn_test_workspace "$target" output-test
+cp -c "$target/debug/librn_m2v.dylib" "$work/"
 clang "$opt" -fobjc-arc -fobjc-arc-exceptions -Wall -Werror -Wno-deprecated-declarations \
     -DRN_M2V_DCN_TARGETS -Iplugin -I"$root/RedNaviDisplay" \
     tests/target_output.m plugin/{plugin,plugin_ws,commands,display}.m "$work/librn_m2v.dylib" \
